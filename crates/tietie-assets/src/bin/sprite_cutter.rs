@@ -1,0 +1,537 @@
+//! 纯 Rust 精灵图后处理与 2×2 WebP/PNG 切帧导入工具（零 Python 依赖）：
+//! - `icon <input> <output_png>`：从绿幕方形图自动洪泛抠图去绿边，输出 `256×256` 透明底 PNG。
+//! - `inspect <dir>`：检测目录下所有图片尺寸与四角 Alpha/颜色，确认是否自带透明通道。
+//! - `import_zip_dir <extracted_dir> <assets_dir>`：
+//!   将 8 张 2×2 序列帧 WebP/PNG 精准拆分成 32 帧（单熊 256×256、双熊 384×256，脚底基线 y=236）
+//!   及 2 张伴生面板高清头像（192×192），自动兼容透明底、绿幕或纯白底闭合轮廓安全去底。
+
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use image::imageops::FilterType;
+use image::{Rgba, RgbaImage};
+
+const OUT_SIZE: u32 = 256;
+const BASELINE_Y: u32 = 236;
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        bail!(
+            "Usage:\n  sprite_cutter icon <input> <output_png>\n  sprite_cutter inspect <dir>\n  sprite_cutter import_zip_dir <dir> <assets_dir>"
+        );
+    }
+
+    match args[1].as_str() {
+        "icon" => {
+            if args.len() < 4 {
+                bail!("Usage: sprite_cutter icon <input> <output_png>");
+            }
+            process_icon(Path::new(&args[2]), Path::new(&args[3]))
+        }
+        "inspect" => {
+            if args.len() < 3 {
+                bail!("Usage: sprite_cutter inspect <dir>");
+            }
+            inspect_dir(Path::new(&args[2]))
+        }
+        "import_zip_dir" => {
+            if args.len() < 4 {
+                bail!("Usage: sprite_cutter import_zip_dir <dir> <assets_dir>");
+            }
+            import_codex_webp_pack(Path::new(&args[2]), Path::new(&args[3]))
+        }
+        other => bail!("unknown subcommand: {other}"),
+    }
+}
+
+fn inspect_dir(dir: &Path) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let img = image::open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        let tl = img.get_pixel(0, 0).0;
+        let tr = img.get_pixel(w - 1, 0).0;
+        let bl = img.get_pixel(0, h - 1).0;
+        let br = img.get_pixel(w - 1, h - 1).0;
+        let transparent_px = img.pixels().filter(|p| p.0[3] < 20).count();
+        println!(
+            "{}: {}x{} | corners={:?},{:?},{:?},{:?} | transparent_px={}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            w,
+            h,
+            tl,
+            tr,
+            bl,
+            br,
+            transparent_px
+        );
+    }
+    Ok(())
+}
+
+fn import_codex_webp_pack(src_dir: &Path, assets_dir: &Path) -> Result<()> {
+    let load_2x2 = |name: &str| -> Result<[RgbaImage; 4]> {
+        let path = src_dir.join(name);
+        let src = image::open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?
+            .to_rgba8();
+        let (w, h) = src.dimensions();
+        let hw = w / 2;
+        let hh = h / 2;
+        Ok([
+            image::imageops::crop_imm(&src, 0, 0, hw, hh).to_image(),
+            image::imageops::crop_imm(&src, hw, 0, w - hw, hh).to_image(),
+            image::imageops::crop_imm(&src, 0, hh, hw, h - hh).to_image(),
+            image::imageops::crop_imm(&src, hw, hh, w - hw, h - hh).to_image(),
+        ])
+    };
+
+    // 1. 一二（yier）— 以 idle_01 本体高度锁定统一缩放比例，彻底避免带爱心/Zzz 的帧把小熊压小！
+    let yier_dir = assets_dir.join("sprites").join("yier");
+    let _ = fs::remove_dir_all(&yier_dir);
+    let [y_idle1, y_idle2, y_walk1, y_walk2] = load_2x2("01-yier-idle-walk.webp")?;
+    let [y_drag1, y_happy1, y_angry1, y_sleep1] = load_2x2("02-yier-interactions.webp")?;
+    let [y_eat1, y_eat2, y_drag2, y_happy2] = load_2x2("03-yier-boba-extra.webp")?;
+
+    let yier_scale = reference_scale_from_idle(&y_idle1);
+    save_single_uniform(&y_idle1, yier_scale, false, &yier_dir.join("idle_01.png"))?;
+    save_single_uniform(&y_idle2, yier_scale, false, &yier_dir.join("idle_02.png"))?;
+    save_single_uniform(&y_walk1, yier_scale, false, &yier_dir.join("walk_01.png"))?;
+    save_single_uniform(&y_walk2, yier_scale, false, &yier_dir.join("walk_02.png"))?;
+    save_single_uniform(&y_drag1, yier_scale, true, &yier_dir.join("drag_01.png"))?;
+    save_single_uniform(&y_drag2, yier_scale, true, &yier_dir.join("drag_02.png"))?;
+    save_single_uniform(&y_happy1, yier_scale, false, &yier_dir.join("happy_01.png"))?;
+    save_single_uniform(&y_happy2, yier_scale, false, &yier_dir.join("happy_02.png"))?;
+    save_single_uniform(&y_angry1, yier_scale, false, &yier_dir.join("angry_01.png"))?;
+    save_single_uniform(&y_sleep1, yier_scale, false, &yier_dir.join("sleep_01.png"))?;
+    save_single_uniform(&y_eat1, yier_scale, false, &yier_dir.join("eat_01.png"))?;
+    save_single_uniform(&y_eat2, yier_scale, false, &yier_dir.join("eat_02.png"))?;
+
+    // 2. 布布（bubu）— 同样以 idle_01 本体高度锁定统一缩放比例
+    let bubu_dir = assets_dir.join("sprites").join("bubu");
+    let _ = fs::remove_dir_all(&bubu_dir);
+    let [b_idle1, b_idle2, b_walk1, b_walk2] = load_2x2("04-bubu-idle-walk.webp")?;
+    let [b_drag1, b_happy1, b_angry1, b_sleep1] = load_2x2("05-bubu-interactions.webp")?;
+    let [b_eat1, b_eat2, b_drag2, b_happy2] = load_2x2("06-bubu-boba-extra.webp")?;
+
+    let bubu_scale = reference_scale_from_idle(&b_idle1);
+    save_single_uniform(&b_idle1, bubu_scale, false, &bubu_dir.join("idle_01.png"))?;
+    save_single_uniform(&b_idle2, bubu_scale, false, &bubu_dir.join("idle_02.png"))?;
+    save_single_uniform(&b_walk1, bubu_scale, false, &bubu_dir.join("walk_01.png"))?;
+    save_single_uniform(&b_walk2, bubu_scale, false, &bubu_dir.join("walk_02.png"))?;
+    save_single_uniform(&b_drag1, bubu_scale, true, &bubu_dir.join("drag_01.png"))?;
+    save_single_uniform(&b_drag2, bubu_scale, true, &bubu_dir.join("drag_02.png"))?;
+    save_single_uniform(&b_happy1, bubu_scale, false, &bubu_dir.join("happy_01.png"))?;
+    save_single_uniform(&b_happy2, bubu_scale, false, &bubu_dir.join("happy_02.png"))?;
+    save_single_uniform(&b_angry1, bubu_scale, false, &bubu_dir.join("angry_01.png"))?;
+    save_single_uniform(&b_sleep1, bubu_scale, false, &bubu_dir.join("sleep_01.png"))?;
+    save_single_uniform(&b_eat1, bubu_scale, false, &bubu_dir.join("eat_01.png"))?;
+    save_single_uniform(&b_eat2, bubu_scale, false, &bubu_dir.join("eat_02.png"))?;
+
+    // 3. 双熊贴贴（duo: hug + snack）
+    let duo_dir = assets_dir.join("sprites").join("duo");
+    let _ = fs::remove_dir_all(&duo_dir);
+    let hug_frames = load_2x2("07-duo-hug.webp")?;
+    for (i, f) in hug_frames.iter().enumerate() {
+        save_duo(f, &duo_dir.join(format!("hug_{:02}.png", i + 1)))?;
+    }
+    let snack_frames = load_2x2("08-duo-strawberry-cake.webp")?;
+    for (i, f) in snack_frames.iter().enumerate() {
+        save_duo(f, &duo_dir.join(format!("snack_{:02}.png", i + 1)))?;
+    }
+
+    // 4. 伴生面板 192×192 精致大头贴（一二选 happy_01，布布选 idle_01）
+    let portraits_dir = assets_dir.join("portraits");
+    save_portrait(&y_happy1, &portraits_dir.join("yier.png"))?;
+    save_portrait(&b_idle1, &portraits_dir.join("bubu.png"))?;
+
+    println!(
+        "Imported all 32 Codex WebP frames + 2 portraits into {}",
+        assets_dir.display()
+    );
+    Ok(())
+}
+
+fn clean_background(cell: &RgbaImage) -> RgbaImage {
+    let mut img = cell.clone();
+    let (w, h) = img.dimensions();
+    let corners = [
+        img.get_pixel(0, 0).0,
+        img.get_pixel(w - 1, 0).0,
+        img.get_pixel(0, h - 1).0,
+        img.get_pixel(w - 1, h - 1).0,
+    ];
+    // 如果四角本身已是透明通道，无需去底！
+    if corners.iter().all(|c| c[3] < 20) {
+        return img;
+    }
+    // 绿幕背景
+    if corners
+        .iter()
+        .all(|c| c[1] as i32 >= 110 && (c[1] as i32 - c[0] as i32) >= 40)
+    {
+        remove_chroma_green_background(&mut img);
+        return img;
+    }
+    // 纯白/近白背景：从外边界洪泛清除，闭合深棕描边完整保护一二内部纯白毛发！
+    if corners
+        .iter()
+        .all(|c| c[0] >= 235 && c[1] >= 235 && c[2] >= 235)
+    {
+        remove_exterior_white_background(&mut img);
+    }
+    img
+}
+
+fn reference_scale_from_idle(idle_cell: &RgbaImage) -> f32 {
+    let cleaned = clean_background(idle_cell);
+    let trimmed = crop_to_alpha_bbox(&cleaned, 2);
+    // 待机帧不含漂浮爱心/Zzz，将其高度规范到 166px，为头顶漂浮爱心留出充足画布余量
+    let ref_height = 166.0f32;
+    let scale_h = ref_height / trimmed.height().max(1) as f32;
+    let scale_w = 186.0 / trimmed.width().max(1) as f32;
+    scale_h.min(scale_w)
+}
+
+fn save_single_uniform(
+    cell: &RgbaImage,
+    uniform_scale: f32,
+    airborne: bool,
+    out_path: &Path,
+) -> Result<()> {
+    let cleaned = clean_background(cell);
+    let trimmed = crop_to_alpha_bbox(&cleaned, 2);
+    // 仅在极端溢出 248px 画布时按比例微缩，否则严格保持与 idle 相同的缩放比
+    let max_fit = (244.0 / trimmed.width().max(1) as f32).min(230.0 / trimmed.height().max(1) as f32);
+    let scale = uniform_scale.min(max_fit);
+    let nw = (trimmed.width() as f32 * scale).round().max(1.0) as u32;
+    let nh = (trimmed.height() as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(&trimmed, nw, nh, FilterType::Lanczos3);
+
+    // 按下半身（底部 55% 区域）水平重心居中，防止右上角飘爱心把小熊整体往左拉偏
+    let body_center_x = lower_body_center_x(&resized);
+    let dx = (128.0 - body_center_x)
+        .round()
+        .clamp(4.0, (OUT_SIZE.saturating_sub(nw).saturating_sub(4)) as f32) as i64;
+    let dy = if airborne {
+        ((OUT_SIZE.saturating_sub(nh)) / 2) as i64
+    } else {
+        (BASELINE_Y.saturating_sub(nh)) as i64
+    };
+
+    let mut canvas = RgbaImage::from_pixel(OUT_SIZE, OUT_SIZE, Rgba([0, 0, 0, 0]));
+    image::imageops::overlay(&mut canvas, &resized, dx, dy);
+    save_png(&canvas, out_path)
+}
+
+fn lower_body_center_x(img: &RgbaImage) -> f32 {
+    let (w, h) = img.dimensions();
+    let start_y = (h as f32 * 0.45) as u32;
+    let mut min_x = w;
+    let mut max_x = 0u32;
+    let mut found = false;
+    for y in start_y..h {
+        for x in 0..w {
+            if img.get_pixel(x, y).0[3] >= 30 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                found = true;
+            }
+        }
+    }
+    if found {
+        (min_x as f32 + max_x as f32) * 0.5
+    } else {
+        w as f32 * 0.5
+    }
+}
+
+fn save_duo(cell: &RgbaImage, out_path: &Path) -> Result<()> {
+    let cleaned = clean_background(cell);
+    let trimmed = crop_to_alpha_bbox(&cleaned, 2);
+    let scale_h = 186.0 / trimmed.height().max(1) as f32;
+    let scale_w = 344.0 / trimmed.width().max(1) as f32;
+    let scale = scale_h.min(scale_w);
+    let nw = (trimmed.width() as f32 * scale).round().max(1.0) as u32;
+    let nh = (trimmed.height() as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(&trimmed, nw, nh, FilterType::Lanczos3);
+
+    let mut canvas = RgbaImage::from_pixel(384, 256, Rgba([0, 0, 0, 0]));
+    let dx = (384u32.saturating_sub(nw)) / 2;
+    let dy = BASELINE_Y.saturating_sub(nh);
+    image::imageops::overlay(&mut canvas, &resized, dx as i64, dy as i64);
+    save_png(&canvas, out_path)
+}
+
+fn save_portrait(cell: &RgbaImage, out_path: &Path) -> Result<()> {
+    let cleaned = clean_background(cell);
+    let trimmed = crop_to_alpha_bbox(&cleaned, 2);
+    let fitted = fit_centered(&trimmed, 192, 168);
+    save_png(&fitted, out_path)
+}
+
+fn process_icon(input: &Path, output: &Path) -> Result<()> {
+    let src = image::open(input)
+        .with_context(|| format!("failed to open {}", input.display()))?
+        .to_rgba8();
+    let cleaned = clean_background(&src);
+    let trimmed = crop_to_alpha_bbox(&cleaned, 4);
+    let fitted = fit_centered(&trimmed, OUT_SIZE, 232);
+    save_png(&fitted, output)?;
+    println!("saved icon -> {}", output.display());
+    Ok(())
+}
+
+/// 外部白底洪泛抠图 + 轮廓抗锯齿柔和羽化（完全保护深棕闭合描边内部的一二白毛！）。
+fn remove_exterior_white_background(img: &mut RgbaImage) {
+    let (w, h) = img.dimensions();
+    let mut visited = vec![false; (w * h) as usize];
+    let mut queue = VecDeque::new();
+
+    let is_near_white = |p: [u8; 4]| -> bool {
+        let min_c = p[0].min(p[1]).min(p[2]);
+        let max_c = p[0].max(p[1]).max(p[2]);
+        min_c >= 232 && (max_c - min_c) <= 18
+    };
+
+    for x in 0..w {
+        for y in [0, h.saturating_sub(1)] {
+            let idx = (y * w + x) as usize;
+            if !visited[idx] && is_near_white(img.get_pixel(x, y).0) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..h {
+        for x in [0, w.saturating_sub(1)] {
+            let idx = (y * w + x) as usize;
+            if !visited[idx] && is_near_white(img.get_pixel(x, y).0) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < h {
+                let nidx = (ny * w + nx) as usize;
+                if !visited[nidx] && is_near_white(img.get_pixel(nx, ny).0) {
+                    visited[nidx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    // 紧邻透明背景的 1px 抗锯齿浅灰/浅白边缘反混合，消除深色壁纸上的白毛边
+    let snapshot = img.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let px = snapshot.get_pixel(x, y).0;
+            if px[3] == 0 {
+                continue;
+            }
+            let mut touches_bg = false;
+            'nbr: for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0
+                        && nx < w as i32
+                        && ny >= 0
+                        && ny < h as i32
+                        && snapshot.get_pixel(nx as u32, ny as u32).0[3] == 0
+                    {
+                        touches_bg = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if !touches_bg {
+                continue;
+            }
+            let luma = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+            if luma > 0.72 {
+                let alpha = ((1.0 - luma) / 0.28).clamp(0.0, 1.0);
+                let new_a = (alpha * 255.0).round() as u8;
+                if new_a < 18 {
+                    img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                } else {
+                    // 还原深棕描边色，避免白边发灰
+                    img.put_pixel(x, y, Rgba([82, 54, 42, new_a]));
+                }
+            }
+        }
+    }
+}
+
+fn remove_chroma_green_background(img: &mut RgbaImage) {
+    let (w, h) = img.dimensions();
+    let mut visited = vec![false; (w * h) as usize];
+    let mut queue = VecDeque::new();
+
+    let is_green_bg = |p: [u8; 4]| -> bool {
+        let r = p[0] as i32;
+        let g = p[1] as i32;
+        let b = p[2] as i32;
+        g >= 110 && (g - r) >= 40 && (g - b) >= 40
+    };
+
+    for x in 0..w {
+        for y in [0, h.saturating_sub(1)] {
+            let idx = (y * w + x) as usize;
+            if !visited[idx] && is_green_bg(img.get_pixel(x, y).0) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..h {
+        for x in [0, w.saturating_sub(1)] {
+            let idx = (y * w + x) as usize;
+            if !visited[idx] && is_green_bg(img.get_pixel(x, y).0) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < h {
+                let nidx = (ny * w + nx) as usize;
+                if !visited[nidx] {
+                    let px = img.get_pixel(nx, ny).0;
+                    let r = px[0] as i32;
+                    let g = px[1] as i32;
+                    let b = px[2] as i32;
+                    if g >= 95 && (g - r) >= 28 && (g - b) >= 28 {
+                        visited[nidx] = true;
+                        queue.push_back((nx, ny));
+                    }
+                }
+            }
+        }
+    }
+
+    for _pass in 0..2 {
+        let snapshot = img.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let px = snapshot.get_pixel(x, y).0;
+                if px[3] == 0 {
+                    continue;
+                }
+                let mut touches_transparent = false;
+                'nbr: for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx >= 0
+                            && nx < w as i32
+                            && ny >= 0
+                            && ny < h as i32
+                            && snapshot.get_pixel(nx as u32, ny as u32).0[3] < 30
+                        {
+                            touches_transparent = true;
+                            break 'nbr;
+                        }
+                    }
+                }
+                if !touches_transparent {
+                    continue;
+                }
+                let r = px[0] as f32;
+                let g = px[1] as f32;
+                let b = px[2] as f32;
+                let rb_max = r.max(b);
+                let green_excess = (g - rb_max).max(0.0);
+                if green_excess > 12.0 {
+                    let spill_ratio = (green_excess / 120.0).clamp(0.0, 1.0);
+                    let new_a = ((px[3] as f32) * (1.0 - spill_ratio * 0.92)).round() as u8;
+                    if new_a < 18 {
+                        img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                    } else {
+                        img.put_pixel(x, y, Rgba([px[0], rb_max.round() as u8, px[2], new_a]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn crop_to_alpha_bbox(img: &RgbaImage, pad: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y).0[3] >= 20 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+    }
+    let x0 = min_x.saturating_sub(pad);
+    let y0 = min_y.saturating_sub(pad);
+    let x1 = (max_x + 1 + pad).min(w);
+    let y1 = (max_y + 1 + pad).min(h);
+    image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image()
+}
+
+fn fit_centered(trimmed: &RgbaImage, canvas_size: u32, inner_max: u32) -> RgbaImage {
+    let scale = inner_max as f32 / trimmed.width().max(trimmed.height()).max(1) as f32;
+    let nw = (trimmed.width() as f32 * scale).round().max(1.0) as u32;
+    let nh = (trimmed.height() as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(trimmed, nw, nh, FilterType::Lanczos3);
+
+    let mut canvas = RgbaImage::from_pixel(canvas_size, canvas_size, Rgba([0, 0, 0, 0]));
+    let dx = (canvas_size.saturating_sub(nw)) / 2;
+    let dy = (canvas_size.saturating_sub(nh)) / 2;
+    image::imageops::overlay(&mut canvas, &resized, dx as i64, dy as i64);
+    canvas
+}
+
+fn save_png(img: &RgbaImage, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    img.save(path)
+        .with_context(|| format!("failed to save {}", path.display()))?;
+    Ok(())
+}

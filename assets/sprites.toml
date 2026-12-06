@@ -1,0 +1,162 @@
+# tietie-pet 精灵图资源清单（Codex 原创一二布布 32 帧原画 + 60 FPS 弹性补间）
+#
+# 单熊统一 256×256 RGBA PNG，脚底基线 y = 236，默认朝右；
+# 双熊贴贴统一 384×256 RGBA PNG，脚底基线 y = 236。
+
+version = 1
+canvas_size = 256
+baseline_y = 236
+default_facing = "right"
+
+[characters.yier]
+display_name = "一二"
+species = "panda_bear"
+
+[characters.yier.clips.idle]
+# 约每 2.5 秒自然眨眼一次，配合 60 FPS 连续呼吸缩放补间
+fps = 2.6
+looping = true
+frames = [
+    "sprites/yier/idle_01.png",
+    "sprites/yier/idle_01.png",
+    "sprites/yier/idle_01.png",
+    "sprites/yier/idle_01.png",
+    "sprites/yier/idle_01.png",
+    "sprites/yier/idle_01.png",
+    "sprites/yier/idle_02.png",
+]
+
+[characters.yier.clips.walk]
+fps = 5.5
+looping = true
+frames = [
+    "sprites/yier/walk_01.png",
+    "sprites/yier/walk_02.png",
+]
+
+[characters.yier.clips.drag]
+fps = 6.0
+looping = true
+frames = [
+    "sprites/yier/drag_01.png",
+    "sprites/yier/drag_02.png",
+]
+
+[characters.yier.clips.happy]
+fps = 5.0
+looping = true
+frames = [
+    "sprites/yier/happy_01.png",
+    "sprites/yier/happy_02.png",
+]
+
+[characters.yier.clips.angry]
+fps = 4.0
+looping = true
+frames = [
+    "sprites/yier/angry_01.png",
+]
+
+[characters.yier.clips.sleep]
+fps = 2.0
+looping = true
+frames = [
+    "sprites/yier/sleep_01.png",
+]
+
+[characters.yier.clips.eat]
+fps = 3.2
+looping = true
+frames = [
+    "sprites/yier/eat_01.png",
+    "sprites/yier/eat_02.png",
+]
+
+[characters.bubu]
+display_name = "布布"
+species = "brown_bear"
+
+[characters.bubu.clips.idle]
+fps = 2.4
+looping = true
+frames = [
+    "sprites/bubu/idle_01.png",
+    "sprites/bubu/idle_01.png",
+    "sprites/bubu/idle_01.png",
+    "sprites/bubu/idle_01.png",
+    "sprites/bubu/idle_01.png",
+    "sprites/bubu/idle_01.png",
+    "sprites/bubu/idle_02.png",
+]
+
+[characters.bubu.clips.walk]
+fps = 5.5
+looping = true
+frames = [
+    "sprites/bubu/walk_01.png",
+    "sprites/bubu/walk_02.png",
+]
+
+[characters.bubu.clips.drag]
+fps = 6.0
+looping = true
+frames = [
+    "sprites/bubu/drag_01.png",
+    "sprites/bubu/drag_02.png",
+]
+
+[characters.bubu.clips.happy]
+fps = 5.0
+looping = true
+frames = [
+    "sprites/bubu/happy_01.png",
+    "sprites/bubu/happy_02.png",
+]
+
+[characters.bubu.clips.angry]
+fps = 4.0
+looping = true
+frames = [
+    "sprites/bubu/angry_01.png",
+]
+
+[characters.bubu.clips.sleep]
+fps = 2.0
+looping = true
+frames = [
+    "sprites/bubu/sleep_01.png",
+]
+
+[characters.bubu.clips.eat]
+fps = 3.2
+looping = true
+frames = [
+    "sprites/bubu/eat_01.png",
+    "sprites/bubu/eat_02.png",
+]
+
+[duo.clips.hug]
+fps = 3.5
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = [
+    "sprites/duo/hug_01.png",
+    "sprites/duo/hug_02.png",
+    "sprites/duo/hug_03.png",
+    "sprites/duo/hug_04.png",
+]
+
+[duo.clips.snack]
+fps = 3.0
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = [
+    "sprites/duo/snack_01.png",
+    "sprites/duo/snack_02.png",
+    "sprites/duo/snack_03.png",
+    "sprites/duo/snack_04.png",
+]

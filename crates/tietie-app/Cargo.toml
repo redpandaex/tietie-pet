@@ -1,0 +1,28 @@
+[package]
+name = "tietie-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Phase 2 预留：启用可选双人格 Agent 模块
+agent = ["dep:tietie-agent"]
+
+[dependencies]
+anyhow = { workspace = true }
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+gpui-tray = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+raw-window-handle = { workspace = true }
+smallvec = { workspace = true }
+tietie-assets = { workspace = true }
+tietie-core = { workspace = true }
+tietie-memory = { workspace = true }
+tietie-agent = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true }
