@@ -2,11 +2,13 @@
 
 mod companion;
 mod duo_overlay;
+mod keyboard_ui;
 mod overlay;
 mod platform;
 mod sprites;
 mod state;
 mod tray;
+mod typing_duo_overlay;
 
 use std::path::PathBuf;
 
@@ -33,8 +35,23 @@ fn resolve_assets_root() -> PathBuf {
         .join("assets")
 }
 
+fn create_application() -> gpui::Application {
+    #[cfg(target_os = "windows")]
+    {
+        gpui::Application::with_platform(std::rc::Rc::new(
+            gpui_windows::WindowsPlatform::new(false)
+                .expect("failed to initialize Windows platform"),
+        ))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        gpui_platform::application()
+    }
+}
+
 fn main() {
-    gpui_platform::application()
+    create_application()
         // 桌宠常驻系统托盘，关闭伴生面板或切换单/双熊时不退出进程
         .with_quit_mode(QuitMode::Explicit)
         .run(|cx: &mut App| {

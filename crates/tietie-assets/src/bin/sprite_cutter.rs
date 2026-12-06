@@ -44,6 +44,12 @@ fn main() -> Result<()> {
             }
             import_codex_webp_pack(Path::new(&args[2]), Path::new(&args[3]))
         }
+        "import_typing_upgrade" => {
+            if args.len() < 4 {
+                bail!("Usage: sprite_cutter import_typing_upgrade <sheets_dir> <assets_dir>");
+            }
+            import_typing_upgrade_pack(Path::new(&args[2]), Path::new(&args[3]))
+        }
         other => bail!("unknown subcommand: {other}"),
     }
 }
@@ -161,6 +167,299 @@ fn import_codex_webp_pack(src_dir: &Path, assets_dir: &Path) -> Result<()> {
         assets_dir.display()
     );
     Ok(())
+}
+
+/// 导入 16 张 2×2 进阶流畅版 + 真实打字流汗图集（共 64 帧），保留现有 idle/angry/sleep/eat/hug/snack，
+/// 使用最大连通域本体锚点锁定比例与重心，彻底杜绝飘爱心、汗珠、速度线与呼气云造成的缩放或横移抖动。
+fn import_typing_upgrade_pack(sheets_dir: &Path, assets_dir: &Path) -> Result<()> {
+    let load_2x2 = |name: &str| -> Result<[RgbaImage; 4]> {
+        let path = sheets_dir.join(name);
+        let src = image::open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?
+            .to_rgba8();
+        let (w, h) = src.dimensions();
+        let hw = w / 2;
+        let hh = h / 2;
+        Ok([
+            image::imageops::crop_imm(&src, 0, 0, hw, hh).to_image(),
+            image::imageops::crop_imm(&src, hw, 0, w - hw, hh).to_image(),
+            image::imageops::crop_imm(&src, 0, hh, hw, h - hh).to_image(),
+            image::imageops::crop_imm(&src, hw, hh, w - hw, h - hh).to_image(),
+        ])
+    };
+
+    for bear in ["yier", "bubu"] {
+        let out_dir = assets_dir.join("sprites").join(bear);
+        let walk_a = load_2x2(&format!("{bear}-walk-a.png"))?;
+        let walk_b = load_2x2(&format!("{bear}-walk-b.png"))?;
+        let happy = load_2x2(&format!("{bear}-happy-4f.png"))?;
+        let drag = load_2x2(&format!("{bear}-drag-4f.png"))?;
+        let type_normal = load_2x2(&format!("{bear}-type-normal.png"))?;
+        let type_fast = load_2x2(&format!("{bear}-type-fast.png"))?;
+        let type_sweat = load_2x2(&format!("{bear}-type-sweat.png"))?;
+
+        // 1. 走路 / 跳跃 / 拎起：按直立经过帧（walk_a[2]）锁死与 idle_01 一致的 166px 角色高度
+        let motion_scale = body_reference_scale(&walk_a[2], 1, 166.0, 190.0);
+        for (idx, cell) in walk_a.iter().chain(walk_b.iter()).enumerate() {
+            save_anchored_frame(
+                cell,
+                OUT_SIZE,
+                OUT_SIZE,
+                1,
+                motion_scale,
+                Some(BASELINE_Y),
+                &out_dir.join(format!("walk_{:02}.png", idx + 1)),
+            )?;
+        }
+
+        // 开心蹦跳：蓄力(落基线) -> 起跳(-10px) -> 最高点(-20px) -> 落地(落基线)
+        let happy_baselines = [BASELINE_Y, BASELINE_Y - 10, BASELINE_Y - 20, BASELINE_Y];
+        for (idx, cell) in happy.iter().enumerate() {
+            save_anchored_frame(
+                cell,
+                OUT_SIZE,
+                OUT_SIZE,
+                1,
+                motion_scale,
+                Some(happy_baselines[idx]),
+                &out_dir.join(format!("happy_{:02}.png", idx + 1)),
+            )?;
+        }
+
+        // 拎起悬空：垂直居中 + 本体水平居中
+        for (idx, cell) in drag.iter().enumerate() {
+            save_anchored_frame(
+                cell,
+                OUT_SIZE,
+                OUT_SIZE,
+                1,
+                motion_scale,
+                None,
+                &out_dir.join(format!("drag_{:02}.png", idx + 1)),
+            )?;
+        }
+
+        // 2. 单熊打字 12 帧：统一以 type_normal[0] 本体高度锁定 178px，
+        // 速度线/汗珠/呼气云均不参与重心计算，切帧零横移！
+        let typing_scale = body_reference_scale(&type_normal[0], 1, 178.0, 198.0);
+        for (idx, cell) in type_normal.iter().enumerate() {
+            save_anchored_frame(
+                cell,
+                OUT_SIZE,
+                OUT_SIZE,
+                1,
+                typing_scale,
+                Some(BASELINE_Y),
+                &out_dir.join(format!("type_normal_{:02}.png", idx + 1)),
+            )?;
+        }
+        for (idx, cell) in type_fast.iter().enumerate() {
+            save_anchored_frame(
+                cell,
+                OUT_SIZE,
+                OUT_SIZE,
+                1,
+                typing_scale,
+                Some(BASELINE_Y),
+                &out_dir.join(format!("type_fast_{:02}.png", idx + 1)),
+            )?;
+        }
+        for (idx, cell) in type_sweat.iter().enumerate() {
+            save_anchored_frame(
+                cell,
+                OUT_SIZE,
+                OUT_SIZE,
+                1,
+                typing_scale,
+                Some(BASELINE_Y),
+                &out_dir.join(format!("type_sweat_{:02}.png", idx + 1)),
+            )?;
+        }
+    }
+
+    // 3. 双熊共用打字 8 帧（384×256，以两只熊本体 top-2 连通域锚定比例和重心）
+    let duo_dir = assets_dir.join("sprites").join("duo");
+    let duo_normal = load_2x2("duo-type-normal.png")?;
+    let duo_sweat = load_2x2("duo-type-sweat.png")?;
+    let duo_scale = body_reference_scale(&duo_normal[0], 2, 184.0, 342.0);
+    for (idx, cell) in duo_normal.iter().enumerate() {
+        save_anchored_frame(
+            cell,
+            384,
+            256,
+            2,
+            duo_scale,
+            Some(BASELINE_Y),
+            &duo_dir.join(format!("type_normal_{:02}.png", idx + 1)),
+        )?;
+    }
+    for (idx, cell) in duo_sweat.iter().enumerate() {
+        save_anchored_frame(
+            cell,
+            384,
+            256,
+            2,
+            duo_scale,
+            Some(BASELINE_Y),
+            &duo_dir.join(format!("type_sweat_{:02}.png", idx + 1)),
+        )?;
+    }
+
+    println!(
+        "Imported all 64 upgraded frames (8-frame walk, 4-frame happy/drag, solo & duo typing) into {}",
+        assets_dir.display()
+    );
+    Ok(())
+}
+
+/// 寻找前 `top_k` 个最大非透明连通域的合并包围盒，自动忽略飘浮爱心、汗珠、速度线与呼气云。
+fn main_body_bbox(img: &RgbaImage, top_k: usize) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    let total = (w as usize) * (h as usize);
+    let mut visited = vec![false; total];
+    let mut components: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
+    let mut queue = VecDeque::new();
+
+    for sy in 0..h {
+        for sx in 0..w {
+            let start_idx = (sy * w + sx) as usize;
+            if visited[start_idx] || img.get_pixel(sx, sy).0[3] < 30 {
+                continue;
+            }
+            visited[start_idx] = true;
+            queue.push_back((sx, sy));
+            let mut count = 0usize;
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (sx, sy, sx, sy);
+
+            while let Some((x, y)) = queue.pop_front() {
+                count += 1;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let nidx = (ny * w + nx) as usize;
+                        if !visited[nidx] && img.get_pixel(nx, ny).0[3] >= 30 {
+                            visited[nidx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            components.push((count, min_x, min_y, max_x, max_y));
+        }
+    }
+
+    if components.is_empty() {
+        return None;
+    }
+    components.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for &(_, x0, y0, x1, y1) in components.iter().take(top_k.max(1)) {
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+    Some((min_x, min_y, max_x + 1, max_y + 1))
+}
+
+fn body_reference_scale(cell: &RgbaImage, top_k: usize, target_h: f32, max_w: f32) -> f32 {
+    let cleaned = clean_background(cell);
+    if let Some((x0, y0, x1, y1)) = main_body_bbox(&cleaned, top_k) {
+        let bw = (x1 - x0).max(1) as f32;
+        let bh = (y1 - y0).max(1) as f32;
+        (target_h / bh).min(max_w / bw)
+    } else {
+        reference_scale_from_idle(&cleaned)
+    }
+}
+
+fn save_anchored_frame(
+    cell: &RgbaImage,
+    canvas_w: u32,
+    canvas_h: u32,
+    top_k: usize,
+    uniform_scale: f32,
+    baseline_y: Option<u32>,
+    out_path: &Path,
+) -> Result<()> {
+    let cleaned = clean_background(cell);
+    let (w, h) = cleaned.dimensions();
+
+    // 全图非透明包围盒（保留爱心、汗珠、速度线与呼气云）
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            if cleaned.get_pixel(x, y).0[3] >= 20 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return save_png(
+            &RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0])),
+            out_path,
+        );
+    }
+
+    let trim_x0 = min_x.saturating_sub(2);
+    let trim_y0 = min_y.saturating_sub(2);
+    let trim_x1 = (max_x + 3).min(w);
+    let trim_y1 = (max_y + 3).min(h);
+    let trimmed =
+        image::imageops::crop_imm(&cleaned, trim_x0, trim_y0, trim_x1 - trim_x0, trim_y1 - trim_y0)
+            .to_image();
+
+    let (body_x0, _body_y0, body_x1, body_y1) =
+        main_body_bbox(&cleaned, top_k).unwrap_or((min_x, min_y, max_x + 1, max_y + 1));
+
+    let max_fit = ((canvas_w.saturating_sub(8)) as f32 / trimmed.width().max(1) as f32)
+        .min((canvas_h.saturating_sub(10)) as f32 / trimmed.height().max(1) as f32);
+    let scale = uniform_scale.min(max_fit);
+
+    let nw = (trimmed.width() as f32 * scale).round().max(1.0) as u32;
+    let nh = (trimmed.height() as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(&trimmed, nw, nh, FilterType::Lanczos3);
+
+    // 将本体水平中心与本体脚底基线投影到缩放后的贴图坐标中
+    let body_cx_in_resized = ((body_x0 + body_x1) as f32 * 0.5 - trim_x0 as f32) * scale;
+    let body_bottom_in_resized = (body_y1.saturating_sub(trim_y0)) as f32 * scale;
+
+    let max_dx = canvas_w.saturating_sub(nw).saturating_sub(4) as f32;
+    let dx = (canvas_w as f32 * 0.5 - body_cx_in_resized)
+        .round()
+        .clamp(4.0, max_dx.max(4.0)) as i64;
+
+    let max_dy = canvas_h.saturating_sub(nh).saturating_sub(4) as f32;
+    let dy = match baseline_y {
+        Some(base_y) => (base_y as f32 - body_bottom_in_resized)
+            .round()
+            .clamp(4.0, max_dy.max(4.0)) as i64,
+        None => ((canvas_h.saturating_sub(nh)) / 2) as i64,
+    };
+
+    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+    image::imageops::overlay(&mut canvas, &resized, dx, dy);
+    save_png(&canvas, out_path)
 }
 
 fn clean_background(cell: &RgbaImage) -> RgbaImage {

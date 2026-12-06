@@ -7,6 +7,7 @@ members = [
     "crates/tietie-agent",
     "crates/tietie-app",
 ]
+exclude = ["patches/gpui_ce_render"]
 default-members = ["crates/tietie-app"]
 
 [workspace.package]
@@ -17,10 +18,11 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
-gpui = { package = "gpui-ce", version = "0.3.0" }
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { package = "gpui_ce_platform", version = "0.3.0" }
+gpui_windows = { package = "gpui_ce_windows", version = "0.3.0", default-features = false }
 gpui-tray = { version = "0.3.0", default-features = false, features = ["gpui-ce", "menu-state"] }
-image = { version = "0.25.5", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25.5", default-features = false, features = ["png", "webp"] }
 log = "0.4"
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
@@ -31,7 +33,9 @@ windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -40,3 +44,13 @@ tietie-core = { path = "crates/tietie-core" }
 tietie-memory = { path = "crates/tietie-memory" }
 tietie-assets = { path = "crates/tietie-assets" }
 tietie-agent = { path = "crates/tietie-agent" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[patch.crates-io]
+gpui_ce_render = { path = "patches/gpui_ce_render" }

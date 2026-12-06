@@ -13,7 +13,6 @@ agent = ["dep:tietie-agent"]
 [dependencies]
 anyhow = { workspace = true }
 gpui = { workspace = true }
-gpui_platform = { workspace = true }
 gpui-tray = { workspace = true }
 image = { workspace = true }
 log = { workspace = true }
@@ -25,4 +24,8 @@ tietie-memory = { workspace = true }
 tietie-agent = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+gpui_windows = { workspace = true }
 windows = { workspace = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+gpui_platform = { workspace = true }

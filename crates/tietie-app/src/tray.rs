@@ -3,7 +3,7 @@
 use gpui::{App, Menu, MenuItem, NoAction, actions};
 use gpui_tray::{Icon, Tray};
 use tietie_assets::load_tray_icon_rgba;
-use tietie_core::{DisplayMode, SnackKind};
+use tietie_core::{DisplayMode, SnackKind, TypingMode};
 
 use crate::state::{self, AppState};
 
@@ -16,6 +16,9 @@ actions!(
         ModeDual,
         ModeYierOnly,
         ModeBubuOnly,
+        TypingOff,
+        TypingSolo,
+        TypingDuo,
         FeedMilkTea,
         FeedStrawberryCake,
         FeedWatermelon,
@@ -43,6 +46,9 @@ pub fn install_tray(cx: &mut App) -> gpui_tray::Result<Tray> {
         .on_action(|_: &ModeDual, cx| state::set_display_mode(DisplayMode::Dual, cx))
         .on_action(|_: &ModeYierOnly, cx| state::set_display_mode(DisplayMode::YierOnly, cx))
         .on_action(|_: &ModeBubuOnly, cx| state::set_display_mode(DisplayMode::BubuOnly, cx))
+        .on_action(|_: &TypingOff, cx| state::set_typing_mode(TypingMode::Off, cx))
+        .on_action(|_: &TypingSolo, cx| state::set_typing_mode(TypingMode::Solo, cx))
+        .on_action(|_: &TypingDuo, cx| state::set_typing_mode(TypingMode::DuoShared, cx))
         .on_action(|_: &FeedMilkTea, cx| state::feed_snack_kind(SnackKind::MilkTea, cx))
         .on_action(|_: &FeedStrawberryCake, cx| {
             state::feed_snack_kind(SnackKind::StrawberryCake, cx)
@@ -75,6 +81,7 @@ fn build_menu(cx: &mut App) -> Vec<MenuItem> {
     let prefs = &app.save.preferences;
     let bond = app.save.growth.bond_level();
     let mode = prefs.display_mode;
+    let typing_mode = prefs.typing_mode;
     let click_through = prefs.click_through;
     let patrol = prefs.patrol_enabled;
     let scale = prefs.scale;
@@ -106,6 +113,12 @@ fn build_menu(cx: &mut App) -> Vec<MenuItem> {
         MenuItem::separator(),
         MenuItem::action("防打扰鼠标穿透模式", ToggleClickThrough).checked(click_through),
         MenuItem::action("沿屏幕底部自由漫步", TogglePatrol).checked(patrol),
+        MenuItem::submenu(Menu::new("键盘同步打字").items([
+            MenuItem::action("关闭键盘同步", TypingOff).checked(typing_mode == TypingMode::Off),
+            MenuItem::action("单熊独立键盘", TypingSolo).checked(typing_mode == TypingMode::Solo),
+            MenuItem::action("双熊共用键盘", TypingDuo)
+                .checked(typing_mode == TypingMode::DuoShared),
+        ])),
         MenuItem::submenu(Menu::new("同屏角色模式").items([
             MenuItem::action(DisplayMode::Dual.label(), ModeDual)
                 .checked(mode == DisplayMode::Dual),

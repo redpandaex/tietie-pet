@@ -1,10 +1,10 @@
-//! 透明无边框置顶宠物浮窗 View（默认 180×180，支持 75%~150% 实时缩放，方案 A 核心实现）。
+//! 透明无边框置顶宠物浮窗 View（常规 180×180；单熊键盘同步模式自动平滑切换为 194×236 键桌浮窗）。
 //!
 //! - 60 FPS 异步循环推进 `PetSimulation` 状态机与 `FramePlayer` 帧动画；
 //! - 左键按下位移 > 5px 进入自定义平滑拖拽（Win32 `GetCursorPos` + `SetWindowPos`，免受 Aero Snap 干扰），
-//!   松手进入重力下落与 Q 弹着陆；
+//!   松手进入重力下落与 Q 弹着陆（单熊键盘模式下松手直接留在目标位置方便任意摆放）；
 //! - 左键轻点触发摸头冒爱心（连戳 5 次鼓嘴生气）；
-//! - 双熊靠近或拖拽到一起自动合并触发专属「贴贴抱抱」合体演出；
+//! - 开启「单熊键盘」后切换正面打字序列帧并在正下方渲染 60% 实体机械键盘，实时跟随真实按键与手速流汗；
 //! - 右键呼出伴生面板。
 
 use std::time::{Duration, Instant};
@@ -15,15 +15,19 @@ use gpui::{
 };
 use tietie_assets::FramePlayer;
 use tietie_core::{
-    BearKind, DuoSceneKind, PetAction, PetConfig, PetSimulation, SnackKind, WorkArea, ambient_line,
+    BearKind, DuoSceneKind, Facing, PetAction, PetConfig, PetSimulation, SnackKind, TypingTier,
+    WorkArea, ambient_line,
 };
 
-use crate::platform::{self, NativeWindowHandle, PhysicalPoint};
+use crate::keyboard_ui::render_mini_keyboard;
+use crate::platform::{self, NativeWindowHandle, PhysicalPoint, RawKeyboardMonitor};
 use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ProximityAction};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
+const SOLO_TYPING_BASE_W: f32 = 196.0;
+const SOLO_TYPING_BASE_H: f32 = 238.0;
 
 #[derive(Debug, Clone, Copy)]
 enum PointerState {
@@ -44,12 +48,16 @@ pub struct PetOverlayView {
     kind: BearKind,
     native_handle: Option<NativeWindowHandle>,
     sprites: SpriteCache,
+    raw_keyboard: RawKeyboardMonitor,
     sim: PetSimulation,
     player: FramePlayer,
     pointer: PointerState,
     click_through: bool,
     paused_for_duo: bool,
+    typing_solo: bool,
+    pet_scale: f32,
     scale_factor: f32,
+    elapsed: f32,
     last_tick: Instant,
     work_area_sync_counter: u32,
     ambient_elapsed: f32,
@@ -63,9 +71,11 @@ impl PetOverlayView {
         kind: BearKind,
         native_handle: Option<NativeWindowHandle>,
         sprites: SpriteCache,
+        raw_keyboard: RawKeyboardMonitor,
         work_area: WorkArea,
         initial_x: f32,
         config: PetConfig,
+        pet_scale: f32,
         patrol_enabled: bool,
         click_through: bool,
         cx: &mut Context<Self>,
@@ -81,12 +91,16 @@ impl PetOverlayView {
             kind,
             native_handle,
             sprites,
+            raw_keyboard,
             sim,
             player: FramePlayer::new("idle"),
             pointer: PointerState::Idle,
             click_through,
             paused_for_duo: false,
+            typing_solo: false,
+            pet_scale: pet_scale.clamp(0.75, 1.5),
             scale_factor,
+            elapsed: 0.0,
             last_tick: Instant::now(),
             work_area_sync_counter: 0,
             ambient_elapsed: 0.0,
@@ -122,7 +136,7 @@ impl PetOverlayView {
     }
 
     pub fn is_sleeping(&self) -> bool {
-        self.sim.action == PetAction::Sleep
+        !self.typing_solo && self.sim.action == PetAction::Sleep
     }
 
     pub fn set_click_through(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -150,6 +164,79 @@ impl PetOverlayView {
         cx.notify();
     }
 
+    /// 切换单熊独立键盘同步模式并同步调整窗口高度与贴底坐标。
+    pub fn set_typing_solo(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.typing_solo == enabled {
+            return;
+        }
+        let prev_w = self.current_window_w();
+        let prev_center_x = self.sim.x + prev_w * 0.5;
+        self.typing_solo = enabled;
+        self.pointer = PointerState::Idle;
+        self.sim.vx = 0.0;
+        self.sim.vy = 0.0;
+        self.sim.action = PetAction::Idle;
+
+        self.apply_window_geometry(prev_center_x, window);
+        if enabled {
+            let msg = match self.kind {
+                BearKind::Yier => "一二键盘已就位！",
+                BearKind::Bubu => "布布同步打字就绪",
+            };
+            self.sim.show_bubble(msg, 2.4);
+        }
+        cx.notify();
+    }
+
+    fn current_window_w(&self) -> f32 {
+        if self.typing_solo {
+            (SOLO_TYPING_BASE_W * self.pet_scale).round()
+        } else {
+            (180.0 * self.pet_scale).round()
+        }
+    }
+
+    fn current_window_h(&self) -> f32 {
+        if self.typing_solo {
+            (SOLO_TYPING_BASE_H * self.pet_scale).round()
+        } else {
+            (180.0 * self.pet_scale).round()
+        }
+    }
+
+    fn apply_window_geometry(&mut self, anchor_center_x: f32, window: &mut Window) {
+        let win_w = self.current_window_w();
+        let win_h = self.current_window_h();
+        self.sim.set_window_size((180.0 * self.pet_scale).round());
+        let max_x = (self.sim.work_area.right() - win_w).max(self.sim.work_area.left);
+        self.sim.x = (anchor_center_x - win_w * 0.5).clamp(self.sim.work_area.left, max_x);
+        if self.typing_solo {
+            self.sim.y = self.sim.work_area.bottom() - win_h + (6.0 * self.pet_scale).round();
+        } else if !matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+            self.sim.y = self.sim.floor_y();
+        }
+        window.resize(size(px(win_w), px(win_h)));
+        if let Some(handle) = self.native_handle {
+            let (area, dpi_scale) = platform::work_area_for_window(handle);
+            self.sim.set_work_area(area);
+            self.scale_factor = dpi_scale;
+            platform::move_and_resize_window_logical(
+                handle,
+                self.sim.x,
+                self.sim.y,
+                win_w,
+                win_h,
+                dpi_scale,
+                false,
+            );
+        }
+    }
+
     pub fn resume_from_duo(
         &mut self,
         work_area: WorkArea,
@@ -161,14 +248,23 @@ impl PetOverlayView {
         self.pointer = PointerState::Idle;
         self.last_tick = Instant::now();
         self.sim.set_work_area(work_area);
+        let win_w = self.current_window_w();
         self.sim.x = target_x.clamp(
             work_area.left,
-            (work_area.right() - self.sim.config.window_size).max(work_area.left),
+            (work_area.right() - win_w).max(work_area.left),
         );
-        self.sim.y = self.sim.floor_y();
+        self.sim.y = if self.typing_solo {
+            work_area.bottom() - self.current_window_h() + (6.0 * self.pet_scale).round()
+        } else {
+            self.sim.floor_y()
+        };
         self.sim.vx = 0.0;
         self.sim.vy = 0.0;
-        self.sim.trigger_happy_greet(bubble_text);
+        if self.typing_solo {
+            self.sim.show_bubble(bubble_text, 2.2);
+        } else {
+            self.sim.trigger_happy_greet(bubble_text);
+        }
         if let Some(handle) = self.native_handle {
             let (_, scale) = platform::work_area_for_window(handle);
             self.scale_factor = scale;
@@ -179,29 +275,9 @@ impl PetOverlayView {
     }
 
     pub fn set_scale(&mut self, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let clamped = scale.clamp(0.75, 1.5);
-        let new_size = (180.0 * clamped).round();
-        let prev_center = self.sim.center_x();
-        self.sim.set_window_size(new_size);
-        let max_x = (self.sim.work_area.right() - new_size).max(self.sim.work_area.left);
-        self.sim.x = (prev_center - new_size * 0.5).clamp(self.sim.work_area.left, max_x);
-        if !matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
-            self.sim.y = self.sim.floor_y();
-        }
-        window.resize(size(px(new_size), px(new_size)));
-        if let Some(handle) = self.native_handle {
-            let (_, dpi_scale) = platform::work_area_for_window(handle);
-            self.scale_factor = dpi_scale;
-            platform::move_and_resize_window_logical(
-                handle,
-                self.sim.x,
-                self.sim.y,
-                new_size,
-                new_size,
-                dpi_scale,
-                false,
-            );
-        }
+        let prev_center = self.sim.x + self.current_window_w() * 0.5;
+        self.pet_scale = scale.clamp(0.75, 1.5);
+        self.apply_window_geometry(prev_center, window);
         cx.notify();
     }
 
@@ -214,8 +290,18 @@ impl PetOverlayView {
         self.paused_for_duo = false;
         self.pointer = PointerState::Idle;
         self.sim.set_work_area(work_area);
-        self.sim.x = target_x;
-        self.sim.snap_to_floor();
+        let win_w = self.current_window_w();
+        self.sim.x = target_x.clamp(
+            work_area.left,
+            (work_area.right() - win_w).max(work_area.left),
+        );
+        if self.typing_solo {
+            self.sim.y =
+                work_area.bottom() - self.current_window_h() + (6.0 * self.pet_scale).round();
+            self.sim.show_bubble("已回到任务栏上方 ✓", 2.0);
+        } else {
+            self.sim.snap_to_floor();
+        }
         if let Some(handle) = self.native_handle {
             let (_, scale) = platform::work_area_for_window(handle);
             self.scale_factor = scale;
@@ -226,18 +312,20 @@ impl PetOverlayView {
     }
 
     pub fn trigger_snack_reaction(&mut self, snack: SnackKind, cx: &mut Context<Self>) {
-        self.sim.action = PetAction::Eat;
+        if !self.typing_solo {
+            self.sim.action = PetAction::Eat;
+            self.player.set_clip("eat");
+        }
         self.sim.show_bubble(snack.reaction_line(self.kind), 2.8);
-        self.player.set_clip("eat");
         cx.notify();
     }
 
-    /// 响应伴生面板的「摸头互动」按钮（悬空拖拽或下落时不打断物理动作，仅弹气泡）。
+    /// 响应伴生面板的「摸头互动」按钮（悬空拖拽或打字模式时不打断当前键盘态，仅弹气泡）。
     pub fn trigger_pat_reaction(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+        if self.typing_solo || matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
             let line = match self.kind {
-                BearKind::Yier => "落地再摸头呀~",
-                BearKind::Bubu => "收到，先让我落地~",
+                BearKind::Yier => "边打字边摸头好开心♡",
+                BearKind::Bubu => "收到贴贴能量 ✓",
             };
             self.sim.show_bubble(line, 2.0);
         } else {
@@ -248,14 +336,12 @@ impl PetOverlayView {
 
     pub fn show_reminder_bubble(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         let msg = text.into();
-        if matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+        if self.typing_solo || matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
             self.sim.show_bubble(msg, 4.2);
         } else {
             self.sim.trigger_happy_greet(msg);
-            self.sim.show_bubble(
-                self.sim.bubble.clone().unwrap_or_default(),
-                4.2,
-            );
+            self.sim
+                .show_bubble(self.sim.bubble.clone().unwrap_or_default(), 4.2);
         }
         cx.notify();
     }
@@ -265,7 +351,11 @@ impl PetOverlayView {
             BearKind::Yier => "布布贴贴♡",
             BearKind::Bubu => "贴贴抱抱~",
         };
-        self.sim.trigger_happy_greet(line);
+        if self.typing_solo {
+            self.sim.show_bubble(line, 2.2);
+        } else {
+            self.sim.trigger_happy_greet(line);
+        }
         cx.notify();
     }
 
@@ -290,7 +380,11 @@ impl PetOverlayView {
                 start_origin_y: self.sim.y,
             };
         } else {
-            self.sim.on_pat();
+            if self.typing_solo {
+                self.sim.show_bubble("敲字加油♡", 2.0);
+            } else {
+                self.sim.on_pat();
+            }
             state::record_pat(cx);
             cx.notify();
         }
@@ -317,6 +411,7 @@ impl PetOverlayView {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
+        self.elapsed += dt;
 
         // 定期刷新显示器工作区（应对任务栏自动隐藏/分辨率变更/多屏拖拽）
         self.work_area_sync_counter = self.work_area_sync_counter.wrapping_add(1);
@@ -340,7 +435,15 @@ impl PetOverlayView {
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
-                    self.sim.on_pat();
+                    if self.typing_solo {
+                        let line = match self.kind {
+                            BearKind::Yier => "打字能量 +1 ♡",
+                            BearKind::Bubu => "继续保持节奏 ✓",
+                        };
+                        self.sim.show_bubble(line, 2.0);
+                    } else {
+                        self.sim.on_pat();
+                    }
                     pat_triggered = true;
                 } else if let Some(cur) = platform::cursor_pos_physical() {
                     let dx = (cur.x - start_cursor.x) as f32 / self.scale_factor.max(0.5);
@@ -351,9 +454,14 @@ impl PetOverlayView {
                             start_origin_x,
                             start_origin_y,
                         };
-                        self.sim.begin_drag();
-                        self.sim
-                            .update_drag(start_origin_x + dx, start_origin_y + dy, dt);
+                        if self.typing_solo {
+                            self.sim.x = start_origin_x + dx;
+                            self.sim.y = start_origin_y + dy;
+                        } else {
+                            self.sim.begin_drag();
+                            self.sim
+                                .update_drag(start_origin_x + dx, start_origin_y + dy, dt);
+                        }
                         moved_by_drag = true;
                     }
                 }
@@ -370,12 +478,19 @@ impl PetOverlayView {
                         self.scale_factor = scale;
                         self.sim.set_work_area(area);
                     }
-                    self.sim.end_drag();
+                    if !self.typing_solo {
+                        self.sim.end_drag();
+                    }
                 } else if let Some(cur) = platform::cursor_pos_physical() {
                     let dx = (cur.x - start_cursor.x) as f32 / self.scale_factor.max(0.5);
                     let dy = (cur.y - start_cursor.y) as f32 / self.scale_factor.max(0.5);
-                    self.sim
-                        .update_drag(start_origin_x + dx, start_origin_y + dy, dt);
+                    if self.typing_solo {
+                        self.sim.x = start_origin_x + dx;
+                        self.sim.y = start_origin_y + dy;
+                    } else {
+                        self.sim
+                            .update_drag(start_origin_x + dx, start_origin_y + dy, dt);
+                    }
                     moved_by_drag = true;
                 }
             }
@@ -383,6 +498,33 @@ impl PetOverlayView {
 
         if pat_triggered {
             state::record_pat(cx);
+        }
+
+        // 单熊键盘模式：跳过常规漫步/重力/合体逻辑，仅推进气泡倒计时与拖拽坐标更新
+        if self.typing_solo {
+            if moved_by_drag && let Some(handle) = self.native_handle {
+                platform::move_window_logical(
+                    handle,
+                    self.sim.x,
+                    self.sim.y,
+                    self.scale_factor,
+                    false,
+                );
+            }
+            // 仅消耗气泡倒计时，不走常规漫步/下落
+            if self.sim.bubble.is_some() {
+                let saved_x = self.sim.x;
+                let saved_y = self.sim.y;
+                let was_patrol = self.sim.patrol_enabled;
+                self.sim.patrol_enabled = false;
+                self.sim.action = PetAction::Idle;
+                let _ = self.sim.step(dt);
+                self.sim.patrol_enabled = was_patrol;
+                self.sim.x = saved_x;
+                self.sim.y = saved_y;
+            }
+            cx.notify();
+            return;
         }
 
         let outcome = self.sim.step(dt);
@@ -424,8 +566,8 @@ impl PetOverlayView {
                 );
             }
             let floor_dist = (self.sim.floor_y() - self.sim.y).abs();
-            let can_greet = !moved_by_drag
-                && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall);
+            let can_greet =
+                !moved_by_drag && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall);
             match state::report_overlay_position(
                 self.kind,
                 self.sim.center_x(),
@@ -452,15 +594,122 @@ impl PetOverlayView {
 
         cx.notify();
     }
+
+    fn render_solo_typing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.raw_keyboard.snapshot();
+        let clip = self.sprites.clip(self.kind, snap.solo_clip);
+        // 正面打字图严格保持原始正面朝向，确保画面左右手掌与下方真实键盘左右半区 1:1 对齐
+        let frame_image = clip.frame(snap.solo_frame, Facing::Right);
+
+        let win_w = self.current_window_w();
+        let sprite_size = (146.0 * self.pet_scale).round();
+        let kb_w = (win_w - 10.0).max(136.0);
+        let press_dip = snap.press_pulse * 2.3 * self.pet_scale;
+        let sweat_shake = if snap.tier == TypingTier::Sweat {
+            (self.elapsed * 44.0).sin() * 1.8 * self.pet_scale
+        } else {
+            0.0
+        };
+        let breath_h = if snap.tier == TypingTier::Idle {
+            (self.elapsed * 2.6).sin() * 1.2
+        } else {
+            0.0
+        };
+        let opacity = if self.click_through { 0.74 } else { 1.0 };
+
+        let overlay_id = match self.kind {
+            BearKind::Yier => "pet-overlay-yier",
+            BearKind::Bubu => "pet-overlay-bubu",
+        };
+
+        div()
+            .id(overlay_id)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_end()
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .child(
+                div()
+                    .opacity(opacity)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pb(px(3.0))
+                    .child(
+                        div()
+                            .w(px(sprite_size))
+                            .h(px((sprite_size + breath_h).max(80.0)))
+                            .ml(px(sweat_shake))
+                            .mb(px((-14.0 * self.pet_scale + press_dip).min(0.0)))
+                            .flex()
+                            .items_end()
+                            .justify_center()
+                            .child(img(frame_image).size_full().object_fit(ObjectFit::Contain)),
+                    )
+                    .child(render_mini_keyboard(&snap, kb_w, kb_w >= 210.0)),
+            )
+            .when_some(self.sim.bubble.clone(), |root, text| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px((win_w - 14.0).max(128.0)))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(0xFFF5E9))
+                                .border_1()
+                                .border_color(rgb(0xD5AF96))
+                                .shadow_sm()
+                                .font_family("Microsoft YaHei UI")
+                                .text_size(px(11.0))
+                                .line_height(px(14.5))
+                                .text_color(rgb(0x3C2922))
+                                .child(text),
+                        ),
+                )
+            })
+            .when(self.click_through, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.0))
+                        .right(px(6.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(rgba(0x3C2922CC))
+                        .font_family("Microsoft YaHei UI")
+                        .text_size(px(10.5))
+                        .line_height(px(13.0))
+                        .text_color(rgb(0xFFFAF3))
+                        .child("穿透"),
+                )
+            })
+    }
 }
 
 impl Render for PetOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.typing_solo {
+            return self.render_solo_typing(cx).into_any_element();
+        }
+
         let clip_key = self.sim.action.clip_key();
         let clip = self.sprites.clip(self.kind, clip_key);
         let frame_image = clip.frame(self.player.frame_index(), self.sim.facing);
 
-        // 按当前浮窗尺寸等比缩放精灵并施加 60 FPS 连续弹性补间（脚底为锚点居中对齐）
         let win_size = self.sim.config.window_size;
         let base_sprite = win_size * 0.822;
         let min_sprite = base_sprite * 0.76;
@@ -619,5 +868,6 @@ impl Render for PetOverlayView {
                         .child("穿透"),
                 )
             })
+            .into_any_element()
     }
 }

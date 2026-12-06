@@ -11,7 +11,7 @@ use gpui::{
     Context, FontWeight, ObjectFit, Svg, Window, WindowControlArea, div, img, prelude::*, px, rgb,
     svg,
 };
-use tietie_core::{BearKind, BondLevel, BondUnlock, DisplayMode, SnackKind};
+use tietie_core::{BearKind, BondLevel, BondUnlock, DisplayMode, SnackKind, TypingMode};
 
 use crate::state::{self, AppState, ReminderRuntime};
 
@@ -103,6 +103,7 @@ impl Render for CompanionView {
 
         let active_tab = self.tab;
         let click_through = save.preferences.click_through;
+        let typing_mode = save.preferences.typing_mode;
 
         let body = match active_tab {
             CompanionTab::Care => render_care_tab(
@@ -127,7 +128,12 @@ impl Render for CompanionView {
             .text_color(rgb(INK_PRIMARY))
             .font_family("Microsoft YaHei UI")
             // 顶部一体化自定义暖奶油标题栏（42px）
-            .child(render_custom_titlebar(app_icon, reminders, click_through))
+            .child(render_custom_titlebar(
+                app_icon,
+                reminders,
+                click_through,
+                typing_mode,
+            ))
             // 内容主容器（padding 16/12/14，零冗余留白）
             .child(
                 div()
@@ -180,6 +186,7 @@ fn render_custom_titlebar(
     app_icon: Option<std::sync::Arc<gpui::RenderImage>>,
     reminders: ReminderRuntime,
     click_through: bool,
+    typing_mode: TypingMode,
 ) -> impl IntoElement {
     let (status_label, status_bg, status_border, status_ink) = if reminders.pomodoro_running {
         (
@@ -194,6 +201,13 @@ fn render_custom_titlebar(
             QUIT_HOVER,
             BORDER_SELECTED,
             QUIT_INK,
+        )
+    } else if typing_mode.is_active() {
+        (
+            typing_mode.label().to_string(),
+            BG_SELECTED,
+            BORDER_SELECTED,
+            ACCENT_TERRACOTTA,
         )
     } else {
         (
@@ -318,6 +332,7 @@ fn render_care_tab(
     let click_through = prefs.click_through;
     let patrol_enabled = prefs.patrol_enabled;
     let display_mode = prefs.display_mode;
+    let typing_mode = prefs.typing_mode;
     let is_dual = display_mode == DisplayMode::Dual;
 
     let mood_subtitle = if duo_active {
@@ -600,7 +615,74 @@ fn render_care_tab(
                         )),
                 ),
         )
-        // 4. 显示模式分段控件
+        // 4. 键盘同步打字模式（真实按键映射 + 变速流汗）
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(INK_SECONDARY))
+                                .child("键盘同步打字（仅本地键位映射）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(if typing_mode.is_active() {
+                                    ACCENT_TERRACOTTA
+                                } else {
+                                    INK_SECONDARY
+                                }))
+                                .child(if typing_mode.is_active() {
+                                    "实时同步中"
+                                } else {
+                                    "未开启"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(34.0))
+                        .p(px(3.0))
+                        .gap(px(3.0))
+                        .rounded(px(11.0))
+                        .bg(rgb(TRACK_BG))
+                        .border_1()
+                        .border_color(rgb(TRACK_BORDER))
+                        .flex()
+                        .items_center()
+                        .child(typing_mode_segment(
+                            "typing-off",
+                            "关闭键盘",
+                            typing_mode == TypingMode::Off,
+                            TypingMode::Off,
+                        ))
+                        .child(typing_mode_segment(
+                            "typing-solo",
+                            "单熊键盘",
+                            typing_mode == TypingMode::Solo,
+                            TypingMode::Solo,
+                        ))
+                        .child(typing_mode_segment(
+                            "typing-duo",
+                            "双熊共用",
+                            typing_mode == TypingMode::DuoShared,
+                            TypingMode::DuoShared,
+                        )),
+                ),
+        )
+        // 5. 显示模式分段控件
         .child(
             div()
                 .w_full()
@@ -1541,6 +1623,56 @@ fn mode_segment(
         })
         .on_click(move |_, _, cx| {
             cx.defer(move |cx| state::set_display_mode(mode, cx));
+        })
+        .child(label)
+}
+
+fn typing_mode_segment(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    mode: TypingMode,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h_full()
+        .rounded(px(8.5))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .border_1()
+        .border_color(if active {
+            rgb(BORDER_SELECTED)
+        } else {
+            rgb(TRACK_BG)
+        })
+        .bg(if active {
+            rgb(BG_SELECTED)
+        } else {
+            rgb(TRACK_BG)
+        })
+        .text_color(if active {
+            rgb(ACCENT_TERRACOTTA)
+        } else {
+            rgb(INK_SECONDARY)
+        })
+        .hover(move |s| {
+            if active {
+                s.bg(rgb(BG_SELECTED))
+            } else {
+                s.bg(rgb(BG_HOVER))
+            }
+        })
+        .on_click(move |_, _, cx| {
+            cx.defer(move |cx| state::set_typing_mode(mode, cx));
         })
         .child(label)
 }

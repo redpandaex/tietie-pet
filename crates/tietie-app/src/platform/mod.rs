@@ -3,10 +3,31 @@
 use tietie_core::WorkArea;
 
 #[cfg(target_os = "windows")]
+mod raw_keyboard;
+#[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "windows")]
+pub use raw_keyboard::RawKeyboardMonitor;
+#[cfg(target_os = "windows")]
 use windows as imp;
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone)]
+pub struct RawKeyboardMonitor;
+
+#[cfg(not(target_os = "windows"))]
+impl RawKeyboardMonitor {
+    pub fn start() -> Self {
+        Self
+    }
+
+    pub fn set_enabled(&self, _enabled: bool) {}
+
+    pub fn snapshot(&self) -> tietie_core::TypingSnapshot {
+        tietie_core::TypingSnapshot::default()
+    }
+}
 
 /// 跨平台不透明原生窗口句柄封装（Windows 上即 `HWND` 指针值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

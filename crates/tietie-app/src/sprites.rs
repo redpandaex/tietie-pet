@@ -41,6 +41,7 @@ impl CachedClip {
 pub struct SpriteCache {
     banks: HashMap<BearKind, HashMap<String, CachedClip>>,
     duo_clips: HashMap<DuoSceneKind, CachedClip>,
+    duo_typing_clips: HashMap<String, CachedClip>,
     portraits: HashMap<BearKind, Arc<RenderImage>>,
     app_icon: Option<Arc<RenderImage>>,
 }
@@ -81,6 +82,12 @@ impl SpriteCache {
                 duo_clips.insert(scene, convert_loaded_clip(loaded));
             }
         }
+        let mut duo_typing_clips = HashMap::new();
+        for key in ["type_normal", "type_sweat"] {
+            if let Some(loaded) = raw_duo.clips.get(key).cloned() {
+                duo_typing_clips.insert(key.to_string(), convert_loaded_clip(loaded));
+            }
+        }
 
         let app_icon = image::open(assets_root.join("icon.png"))
             .ok()
@@ -89,6 +96,7 @@ impl SpriteCache {
         Ok(Self {
             banks,
             duo_clips,
+            duo_typing_clips,
             portraits,
             app_icon,
         })
@@ -103,6 +111,12 @@ impl SpriteCache {
 
     pub fn duo_clip(&self, scene: DuoSceneKind) -> Option<&CachedClip> {
         self.duo_clips.get(&scene)
+    }
+
+    pub fn duo_typing_clip(&self, key: &str) -> Option<&CachedClip> {
+        self.duo_typing_clips
+            .get(key)
+            .or_else(|| self.duo_typing_clips.get("type_normal"))
     }
 
     pub fn portrait(&self, kind: BearKind) -> Arc<RenderImage> {

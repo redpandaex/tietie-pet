@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tietie_core::{DisplayMode, GrowthProfile};
+use tietie_core::{DisplayMode, GrowthProfile, TypingMode};
 
 /// 用户桌面体验偏好。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -16,6 +16,9 @@ pub struct PetPreferences {
     /// 番茄钟默认专注时长（分钟，默认 25）。
     #[serde(default = "default_pomodoro_mins")]
     pub pomodoro_mins: u32,
+    /// 键盘同步打字模式（关闭 / 单熊独立键盘 / 双熊共用键盘）。
+    #[serde(default)]
+    pub typing_mode: TypingMode,
 }
 
 fn default_water_reminder_mins() -> u32 {
@@ -36,6 +39,7 @@ impl Default for PetPreferences {
             scale: 1.0,
             water_reminder_mins: default_water_reminder_mins(),
             pomodoro_mins: default_pomodoro_mins(),
+            typing_mode: TypingMode::Off,
         }
     }
 }

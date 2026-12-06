@@ -1,7 +1,7 @@
-# tietie-pet 精灵图资源清单（Codex 原创一二布布 32 帧原画 + 60 FPS 弹性补间）
+# tietie-pet 精灵图资源清单（8 帧走路 + 4 帧跳跃/拎起 + 单/双熊实时打字流汗 + 60 FPS 补间）
 #
-# 单熊统一 256×256 RGBA PNG，脚底基线 y = 236，默认朝右；
-# 双熊贴贴统一 384×256 RGBA PNG，脚底基线 y = 236。
+# 单熊统一 256×256 RGBA PNG，脚底基线 y = 236，默认朝右（打字帧正面居中）；
+# 双熊贴贴/共用打字统一 384×256 RGBA PNG，脚底基线 y = 236。
 
 version = 1
 canvas_size = 256
@@ -13,7 +13,6 @@ display_name = "一二"
 species = "panda_bear"
 
 [characters.yier.clips.idle]
-# 约每 2.5 秒自然眨眼一次，配合 60 FPS 连续呼吸缩放补间
 fps = 2.6
 looping = true
 frames = [
@@ -27,27 +26,37 @@ frames = [
 ]
 
 [characters.yier.clips.walk]
-fps = 5.5
+fps = 9.5
 looping = true
 frames = [
     "sprites/yier/walk_01.png",
     "sprites/yier/walk_02.png",
+    "sprites/yier/walk_03.png",
+    "sprites/yier/walk_04.png",
+    "sprites/yier/walk_05.png",
+    "sprites/yier/walk_06.png",
+    "sprites/yier/walk_07.png",
+    "sprites/yier/walk_08.png",
 ]
 
 [characters.yier.clips.drag]
-fps = 6.0
+fps = 7.5
 looping = true
 frames = [
     "sprites/yier/drag_01.png",
     "sprites/yier/drag_02.png",
+    "sprites/yier/drag_03.png",
+    "sprites/yier/drag_04.png",
 ]
 
 [characters.yier.clips.happy]
-fps = 5.0
+fps = 7.2
 looping = true
 frames = [
     "sprites/yier/happy_01.png",
     "sprites/yier/happy_02.png",
+    "sprites/yier/happy_03.png",
+    "sprites/yier/happy_04.png",
 ]
 
 [characters.yier.clips.angry]
@@ -72,6 +81,36 @@ frames = [
     "sprites/yier/eat_02.png",
 ]
 
+[characters.yier.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/yier/type_normal_01.png",
+    "sprites/yier/type_normal_02.png",
+    "sprites/yier/type_normal_03.png",
+    "sprites/yier/type_normal_04.png",
+]
+
+[characters.yier.clips.type_fast]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/yier/type_fast_01.png",
+    "sprites/yier/type_fast_02.png",
+    "sprites/yier/type_fast_03.png",
+    "sprites/yier/type_fast_04.png",
+]
+
+[characters.yier.clips.type_sweat]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/yier/type_sweat_01.png",
+    "sprites/yier/type_sweat_02.png",
+    "sprites/yier/type_sweat_03.png",
+    "sprites/yier/type_sweat_04.png",
+]
+
 [characters.bubu]
 display_name = "布布"
 species = "brown_bear"
@@ -90,27 +129,37 @@ frames = [
 ]
 
 [characters.bubu.clips.walk]
-fps = 5.5
+fps = 9.5
 looping = true
 frames = [
     "sprites/bubu/walk_01.png",
     "sprites/bubu/walk_02.png",
+    "sprites/bubu/walk_03.png",
+    "sprites/bubu/walk_04.png",
+    "sprites/bubu/walk_05.png",
+    "sprites/bubu/walk_06.png",
+    "sprites/bubu/walk_07.png",
+    "sprites/bubu/walk_08.png",
 ]
 
 [characters.bubu.clips.drag]
-fps = 6.0
+fps = 7.5
 looping = true
 frames = [
     "sprites/bubu/drag_01.png",
     "sprites/bubu/drag_02.png",
+    "sprites/bubu/drag_03.png",
+    "sprites/bubu/drag_04.png",
 ]
 
 [characters.bubu.clips.happy]
-fps = 5.0
+fps = 7.2
 looping = true
 frames = [
     "sprites/bubu/happy_01.png",
     "sprites/bubu/happy_02.png",
+    "sprites/bubu/happy_03.png",
+    "sprites/bubu/happy_04.png",
 ]
 
 [characters.bubu.clips.angry]
@@ -133,6 +182,36 @@ looping = true
 frames = [
     "sprites/bubu/eat_01.png",
     "sprites/bubu/eat_02.png",
+]
+
+[characters.bubu.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/bubu/type_normal_01.png",
+    "sprites/bubu/type_normal_02.png",
+    "sprites/bubu/type_normal_03.png",
+    "sprites/bubu/type_normal_04.png",
+]
+
+[characters.bubu.clips.type_fast]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/bubu/type_fast_01.png",
+    "sprites/bubu/type_fast_02.png",
+    "sprites/bubu/type_fast_03.png",
+    "sprites/bubu/type_fast_04.png",
+]
+
+[characters.bubu.clips.type_sweat]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/bubu/type_sweat_01.png",
+    "sprites/bubu/type_sweat_02.png",
+    "sprites/bubu/type_sweat_03.png",
+    "sprites/bubu/type_sweat_04.png",
 ]
 
 [duo.clips.hug]
@@ -159,4 +238,30 @@ frames = [
     "sprites/duo/snack_02.png",
     "sprites/duo/snack_03.png",
     "sprites/duo/snack_04.png",
+]
+
+[duo.clips.type_normal]
+fps = 1.0
+looping = false
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = [
+    "sprites/duo/type_normal_01.png",
+    "sprites/duo/type_normal_02.png",
+    "sprites/duo/type_normal_03.png",
+    "sprites/duo/type_normal_04.png",
+]
+
+[duo.clips.type_sweat]
+fps = 1.0
+looping = false
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = [
+    "sprites/duo/type_sweat_01.png",
+    "sprites/duo/type_sweat_02.png",
+    "sprites/duo/type_sweat_03.png",
+    "sprites/duo/type_sweat_04.png",
 ]

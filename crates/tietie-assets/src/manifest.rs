@@ -97,6 +97,34 @@ mod tests {
         assert_eq!(manifest.baseline_y, 236);
         assert!(manifest.characters.contains_key("yier"));
         assert!(manifest.characters.contains_key("bubu"));
-        assert!(manifest.duo.is_some());
+        let assets_dir = path.parent().expect("assets dir");
+        for kind in ["yier", "bubu"] {
+            let char_spec = &manifest.characters[kind];
+            assert_eq!(char_spec.clips["walk"].frames.len(), 8);
+            assert_eq!(char_spec.clips["happy"].frames.len(), 4);
+            assert_eq!(char_spec.clips["drag"].frames.len(), 4);
+            assert_eq!(char_spec.clips["type_normal"].frames.len(), 4);
+            assert_eq!(char_spec.clips["type_fast"].frames.len(), 4);
+            assert_eq!(char_spec.clips["type_sweat"].frames.len(), 4);
+            for clip in char_spec.clips.values() {
+                for rel in &clip.frames {
+                    assert!(
+                        assets_dir.join(rel).exists(),
+                        "missing sprite frame: {rel}"
+                    );
+                }
+            }
+        }
+        let duo = manifest.duo.as_ref().expect("duo manifest should exist");
+        assert_eq!(duo.clips["type_normal"].frames.len(), 4);
+        assert_eq!(duo.clips["type_sweat"].frames.len(), 4);
+        for clip in duo.clips.values() {
+            for rel in &clip.frames {
+                assert!(
+                    assets_dir.join(rel).exists(),
+                    "missing duo sprite frame: {rel}"
+                );
+            }
+        }
     }
 }

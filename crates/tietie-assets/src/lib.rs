@@ -82,6 +82,28 @@ impl CharacterSpriteBank {
             );
         }
 
+        // 加载 manifest 中额外的扩展动作帧（如打字模式 type_normal / type_fast / type_sweat）
+        if let Some(cs) = char_spec {
+            for (key, spec) in &cs.clips {
+                if clips.contains_key(key) {
+                    continue;
+                }
+                if let Some(frames_right) = try_load_clip_from_disk(assets_root, &spec.frames) {
+                    let frames_left = frames_right.iter().map(flip_horizontal).collect();
+                    clips.insert(
+                        key.clone(),
+                        LoadedClip {
+                            fps: spec.fps,
+                            looping: spec.looping,
+                            frames_right,
+                            frames_left,
+                            from_disk: true,
+                        },
+                    );
+                }
+            }
+        }
+
         Ok(Self { kind, clips })
     }
 

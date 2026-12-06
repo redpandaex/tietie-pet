@@ -461,20 +461,20 @@ impl PetSimulation {
                 self.drag_sway_x *= 0.85;
             }
             PetAction::Walk => {
-                // 与 5.5 FPS 左右迈步节拍同步的 60 FPS 抛物线小弹跳
-                let hop = (t * 5.5 * std::f32::consts::PI).sin().abs();
-                bob = hop * 5.5;
-                anim_sx = 1.0 - 0.025 * (hop - 0.5);
-                anim_sy = 1.0 + 0.032 * (hop - 0.5);
+                // 配合 8 帧真实迈步序列帧，仅叠加轻柔 3px 步态起伏与 2% 弹性
+                let hop = (t * 4.8 * std::f32::consts::PI).sin().abs();
+                bob = hop * 3.0;
+                anim_sx = 1.0 - 0.018 * (hop - 0.5);
+                anim_sy = 1.0 + 0.022 * (hop - 0.5);
                 self.drag_sway_x *= 0.82;
             }
             PetAction::Happy => {
-                // 保持二头身协调比例：轻巧上下弹跳 + 极柔和 2% 弹性形变
-                let hop = (st * 7.0).sin().abs();
-                bob = hop * 7.5;
-                anim_sx = 1.0 - 0.02 * (hop - 0.5);
-                anim_sy = 1.0 + 0.02 * (hop - 0.5);
-                self.drag_sway_x = (st * 6.5).cos() * 1.4;
+                // 4 帧跳跃原画已自带蓄力→起跳→最高点→落地弧线，代码层只补 2.5px 柔和回弹
+                let hop = (st * 7.2).sin().abs();
+                bob = hop * 2.5;
+                anim_sx = 1.0 - 0.016 * (hop - 0.5);
+                anim_sy = 1.0 + 0.018 * (hop - 0.5);
+                self.drag_sway_x = (st * 6.0).cos() * 1.1;
             }
             PetAction::Angry => {
                 // 气鼓鼓轻微膨胀 + 高频小震动
