@@ -105,7 +105,7 @@ mod tests {
             assert_eq!(char_spec.clips["drag"].frames.len(), 4);
             assert_eq!(char_spec.clips["type_normal"].frames.len(), 4);
             assert_eq!(char_spec.clips["type_fast"].frames.len(), 4);
-            assert_eq!(char_spec.clips["type_sweat"].frames.len(), 4);
+            assert_eq!(char_spec.clips["type_sweat"].frames.len(), 5);
             for clip in char_spec.clips.values() {
                 for rel in &clip.frames {
                     assert!(

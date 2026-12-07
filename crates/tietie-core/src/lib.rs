@@ -10,5 +10,6 @@ pub use growth::{
 };
 pub use physics::{PetConfig, PetSimulation, StepOutcome, WorkArea};
 pub use typing::{
-    KEYBOARD_ROWS, KeyId, KeySpec, KeyZone, TypingMode, TypingSnapshot, TypingTier, TypingTracker,
+    KEYBOARD_ROWS, KeyId, KeyRipple, KeySpec, KeyZone, PawPose, TypingMode, TypingSnapshot,
+    TypingTier, TypingTracker, key_layout_pos,
 };

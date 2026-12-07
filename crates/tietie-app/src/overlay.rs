@@ -19,15 +19,15 @@ use tietie_core::{
     WorkArea, ambient_line,
 };
 
-use crate::keyboard_ui::render_mini_keyboard;
+use crate::keyboard_ui::{KeyboardTheme, keyboard_metrics, render_mini_keyboard};
 use crate::platform::{self, NativeWindowHandle, PhysicalPoint, RawKeyboardMonitor};
 use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ProximityAction};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
-const SOLO_TYPING_BASE_W: f32 = 196.0;
-const SOLO_TYPING_BASE_H: f32 = 238.0;
+pub const SOLO_TYPING_BASE_W: f32 = 204.0;
+const SOLO_TYPING_BASE_H: f32 = 228.0;
 
 #[derive(Debug, Clone, Copy)]
 enum PointerState {
@@ -184,11 +184,8 @@ impl PetOverlayView {
 
         self.apply_window_geometry(prev_center_x, window);
         if enabled {
-            let msg = match self.kind {
-                BearKind::Yier => "一二键盘已就位！",
-                BearKind::Bubu => "布布同步打字就绪",
-            };
-            self.sim.show_bubble(msg, 2.4);
+            // 打字界面保持极简纯净，不弹出多余说明文字气泡
+            self.sim.bubble = None;
         }
         cx.notify();
     }
@@ -216,7 +213,7 @@ impl PetOverlayView {
         let max_x = (self.sim.work_area.right() - win_w).max(self.sim.work_area.left);
         self.sim.x = (anchor_center_x - win_w * 0.5).clamp(self.sim.work_area.left, max_x);
         if self.typing_solo {
-            self.sim.y = self.sim.work_area.bottom() - win_h + (6.0 * self.pet_scale).round();
+            self.sim.y = self.sim.work_area.bottom() - win_h + (8.0 * self.pet_scale).round();
         } else if !matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
             self.sim.y = self.sim.floor_y();
         }
@@ -254,7 +251,7 @@ impl PetOverlayView {
             (work_area.right() - win_w).max(work_area.left),
         );
         self.sim.y = if self.typing_solo {
-            work_area.bottom() - self.current_window_h() + (6.0 * self.pet_scale).round()
+            work_area.bottom() - self.current_window_h() + (8.0 * self.pet_scale).round()
         } else {
             self.sim.floor_y()
         };
@@ -297,8 +294,7 @@ impl PetOverlayView {
         );
         if self.typing_solo {
             self.sim.y =
-                work_area.bottom() - self.current_window_h() + (6.0 * self.pet_scale).round();
-            self.sim.show_bubble("已回到任务栏上方 ✓", 2.0);
+                work_area.bottom() - self.current_window_h() + (8.0 * self.pet_scale).round();
         } else {
             self.sim.snap_to_floor();
         }
@@ -598,22 +594,33 @@ impl PetOverlayView {
     fn render_solo_typing(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.raw_keyboard.snapshot();
         let clip = self.sprites.clip(self.kind, snap.solo_clip);
-        // 正面打字图严格保持原始正面朝向，确保画面左右手掌与下方真实键盘左右半区 1:1 对齐
+        // 正面 Bongo Cat 趴键盘图严格保持原始正面朝向，确保画面左右爪与键盘左右半区 1:1 对应
         let frame_image = clip.frame(snap.solo_frame, Facing::Right);
 
         let win_w = self.current_window_w();
+        let kb_w = (182.0 * self.pet_scale).round();
+        let kb_m = keyboard_metrics(kb_w);
+        let shadow_pad_b = (12.0 * self.pet_scale).round();
+
         let sprite_size = (146.0 * self.pet_scale).round();
-        let kb_w = (win_w - 10.0).max(136.0);
-        let press_dip = snap.press_pulse * 2.3 * self.pet_scale;
-        let sweat_shake = if snap.tier == TypingTier::Sweat {
-            (self.elapsed * 44.0).sin() * 1.8 * self.pet_scale
-        } else {
-            0.0
+        // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到奶白键盘上沿内 2px
+        let torso_from_bottom = sprite_size * (20.0 / 256.0);
+        let press_down = snap.solo_pulse * 1.9 * self.pet_scale;
+        let breath = match snap.tier {
+            TypingTier::Idle => (self.elapsed * 2.3).sin() * 1.0 * self.pet_scale,
+            TypingTier::Sweat => (self.elapsed * 3.1).sin() * 0.55 * self.pet_scale,
+            _ => 0.0,
         };
-        let breath_h = if snap.tier == TypingTier::Idle {
-            (self.elapsed * 2.6).sin() * 1.2
-        } else {
-            0.0
+        let sprite_bottom = (shadow_pad_b + kb_m.total_height
+            - 2.0 * self.pet_scale
+            - torso_from_bottom
+            - press_down
+            + breath)
+            .max(0.0);
+
+        let theme = match self.kind {
+            BearKind::Yier => KeyboardTheme::Yier,
+            BearKind::Bubu => KeyboardTheme::Bubu,
         };
         let opacity = if self.click_through { 0.74 } else { 1.0 };
 
@@ -626,32 +633,36 @@ impl PetOverlayView {
             .id(overlay_id)
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_end()
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            // 下层：现代奶白 3D 迷你机械键盘（极简无刻键帽 + 角色专属柔光余晖与涟漪星尘）
             .child(
                 div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(shadow_pad_b))
                     .opacity(opacity)
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .pb(px(3.0))
+                    .justify_center()
+                    .child(render_mini_keyboard(&snap, kb_w, false, theme)),
+            )
+            // 上层：Bongo Cat 趴键盘小熊（平直胸口紧贴键盘上沿，拍键小爪自然跨在键盘顶缘）
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(sprite_bottom))
+                    .opacity(opacity)
+                    .flex()
+                    .justify_center()
                     .child(
                         div()
-                            .w(px(sprite_size))
-                            .h(px((sprite_size + breath_h).max(80.0)))
-                            .ml(px(sweat_shake))
-                            .mb(px((-14.0 * self.pet_scale + press_dip).min(0.0)))
-                            .flex()
-                            .items_end()
-                            .justify_center()
+                            .size(px(sprite_size))
                             .child(img(frame_image).size_full().object_fit(ObjectFit::Contain)),
-                    )
-                    .child(render_mini_keyboard(&snap, kb_w, kb_w >= 210.0)),
+                    ),
             )
             .when_some(self.sim.bubble.clone(), |root, text| {
                 root.child(
@@ -668,14 +679,14 @@ impl PetOverlayView {
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded_full()
-                                .bg(rgb(0xFFF5E9))
+                                .bg(rgb(0xFFFBF6))
                                 .border_1()
-                                .border_color(rgb(0xD5AF96))
+                                .border_color(rgb(0xE8D4C4))
                                 .shadow_sm()
                                 .font_family("Microsoft YaHei UI")
                                 .text_size(px(11.0))
                                 .line_height(px(14.5))
-                                .text_color(rgb(0x3C2922))
+                                .text_color(rgb(0x5C4338))
                                 .child(text),
                         ),
                 )

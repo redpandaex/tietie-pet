@@ -20,7 +20,7 @@ use tietie_memory::{JsonProfileStore, ProfileStore, SaveState};
 
 use crate::companion::CompanionView;
 use crate::duo_overlay::DuoOverlayView;
-use crate::overlay::PetOverlayView;
+use crate::overlay::{PetOverlayView, SOLO_TYPING_BASE_W};
 use crate::platform::{self, NativeWindowHandle, RawKeyboardMonitor};
 use crate::sprites::SpriteCache;
 use crate::typing_duo_overlay::{DUO_TYPING_BASE_H, DUO_TYPING_BASE_W, DuoTypingOverlayView};
@@ -280,7 +280,7 @@ pub fn sync_overlay_windows(cx: &mut App) {
 
         if should_show && existing.is_none() {
             let initial_x = if typing_mode == TypingMode::Solo {
-                let solo_w = (196.0 * pet_scale).round();
+                let solo_w = (SOLO_TYPING_BASE_W * pet_scale).round();
                 let center_x = match kind {
                     BearKind::Yier => work_area.right() - solo_w * 1.5 - 28.0,
                     BearKind::Bubu => work_area.right() - solo_w * 0.5 - 14.0,
@@ -462,8 +462,8 @@ fn open_duo_typing_window(cx: &mut App) {
     let (work_area, _) = platform::primary_work_area_logical();
     let w = (DUO_TYPING_BASE_W * scale).round();
     let h = (DUO_TYPING_BASE_H * scale).round();
-    let x = (work_area.right() - w - 24.0).max(work_area.left + 16.0);
-    let y = work_area.bottom() - h + (6.0 * scale).round();
+    let x = (work_area.right() - w - 20.0).max(work_area.left + 16.0);
+    let y = work_area.bottom() - h + (8.0 * scale).round();
     let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
 
     let options = WindowOptions {
@@ -949,7 +949,7 @@ pub fn reset_positions(cx: &mut App) {
 
     for (kind, window) in entries {
         let target_x = if typing_mode == TypingMode::Solo {
-            let solo_w = (196.0 * pet_scale).round();
+            let solo_w = (SOLO_TYPING_BASE_W * pet_scale).round();
             let x = match kind {
                 BearKind::Yier => work_area.right() - solo_w * 2.0 - 28.0,
                 BearKind::Bubu => work_area.right() - solo_w - 14.0,

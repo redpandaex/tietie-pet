@@ -1,138 +1,359 @@
-//! GPUI 60% 实体机械键盘渲染组件（与真实物理按键 1:1 实时同步亮灯与下沉）。
+//! 现代可爱 3D 奶白客制化 60% 实体机械键盘组件（纯视觉零冗余文字）。
 //!
-//! - 严格采用 15.0u 标准 60% ANSI 键帽比例，适配单熊迷你版（~172px）与双熊宽版（~288px）；
-//! - 暖奶油焦糖机身与伴生面板视觉完全统一，按下的真实键帽即时陶土红高亮并下压；
-//! - 底部集成手速状态胶囊（待命 / 打字中 / 专注输出 / 狂飙爆汗 / 呼~缓口气）与实时 KPS。
+//! 视觉与交互设计：
+//! - 奶油云朵白 + 暖燕麦立体机身（圆润 Squircle 圆角、底部 3D 厚度托盘、柔和悬浮投影、微凹定位板）；
+//! - 双层 3D 键帽（侧裙底座 + 亮面顶盖），草莓粉 `Esc` 与蜜桃粉 `Enter` 马卡龙点缀；
+//! - 顶部极简 2.5px 柔光状态呼吸灯丝（无任何说明文字，35s+ 专注亮暖光、60s+ 微汗泛淡蓝清透微光）；
+//! - 60 FPS 真实键帽下沉行程 + 320ms 平滑渐隐背光余晖 + 精确键心柔光涟漪环与漂浮星尘光点；
+//! - 特殊功能键全部采用纯几何极简符号，彻底杜绝 Windows 缺字方块 `▯` 与极小字体裁切。
 
-use gpui::{FontWeight, IntoElement, div, prelude::*, px, rgb};
-use tietie_core::{KEYBOARD_ROWS, KeySpec, TypingSnapshot, TypingTier};
+use gpui::{
+    BoxShadow, FontWeight, IntoElement, Rgba, div, linear_color_stop, linear_gradient, prelude::*,
+    px, rgb, rgba,
+};
+use tietie_core::{
+    KEYBOARD_ROWS, KeyId, KeySpec, TypingSnapshot, TypingTier, key_layout_pos,
+};
 
-const CASE_BG: u32 = 0xEAD7C5;
-const CASE_BORDER: u32 = 0xCBB09A;
-const PLATE_BG: u32 = 0xD8C1AD;
-const KEY_ALPHA_BG: u32 = 0xFFFDF9;
-const KEY_MOD_BG: u32 = 0xF3E6D8;
-const KEY_BORDER: u32 = 0xCCB29C;
-const KEY_TEXT: u32 = 0x5A4237;
-const KEY_ACTIVE_BG: u32 = 0x9B4937;
-const KEY_ACTIVE_BORDER: u32 = 0x7A3425;
-const KEY_ACTIVE_TEXT: u32 = 0xFFFAF3;
-const KEY_SWEAT_ACTIVE_BG: u32 = 0xC64536;
-const KEY_SWEAT_ACTIVE_BORDER: u32 = 0x942D21;
+/// 键盘柔和背光主题（按角色区分暖粉 / 暖杏，双熊共用分区亮灯）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardTheme {
+    /// 一二：草莓蜜桃暖粉光
+    Yier,
+    /// 布布：焦糖蜂蜜暖杏光
+    Bubu,
+    /// 双熊共用：左半区草莓粉光 + 右半区蜂蜜杏光 + 空格粉杏柔光
+    DuoShared,
+}
 
-/// 渲染实时响应真实按键的 60% 机械键盘。
-///
-/// - `width_px`：键盘总宽（例如单熊 `172.0 * scale`，双熊 `288.0 * scale`）；
-/// - `show_legends`：宽版显示完整键帽字符，极小缩放时自动精简保持清晰。
+/// 键盘精确像素几何度量，供浮窗将小熊平直胸口底边严丝合缝对齐到键盘上沿。
+#[derive(Debug, Clone, Copy)]
+pub struct KeyboardMetrics {
+    pub width: f32,
+    pub total_height: f32,
+    pub outer_pad_x: f32,
+    pub outer_pad_top: f32,
+    pub outer_pad_bottom: f32,
+    pub plate_pad: f32,
+    pub gap: f32,
+    pub key_h: f32,
+    pub lip_h: f32,
+    pub status_bar_h: f32,
+    pub status_gap: f32,
+}
+
+pub fn keyboard_metrics(width_px: f32) -> KeyboardMetrics {
+    let wide = width_px >= 235.0;
+    let outer_pad_x = if wide {
+        (width_px * 0.028).clamp(7.0, 10.0)
+    } else {
+        (width_px * 0.026).clamp(4.5, 6.5)
+    };
+    let outer_pad_top = if wide { 6.5 } else { 4.5 };
+    let outer_pad_bottom = if wide { 7.5 } else { 5.5 };
+    let plate_pad = if wide { 3.0 } else { 2.0 };
+    let gap = if wide { 2.4 } else { 1.6 };
+    let key_h = if wide {
+        (width_px * 0.058).clamp(14.5, 21.0)
+    } else {
+        (width_px * 0.056).clamp(9.5, 14.0)
+    };
+    let lip_h = if wide { 3.5 } else { 2.5 };
+    let status_bar_h = if wide { 2.5 } else { 2.0 };
+    let status_gap = if wide { 4.5 } else { 3.0 };
+
+    let plate_h = plate_pad * 2.0 + key_h * 5.0 + gap * 4.0;
+    let deck_h = outer_pad_top + status_bar_h + status_gap + plate_h + outer_pad_bottom + 2.0;
+    let total_height = deck_h + lip_h;
+
+    KeyboardMetrics {
+        width: width_px,
+        total_height,
+        outer_pad_x,
+        outer_pad_top,
+        outer_pad_bottom,
+        plate_pad,
+        gap,
+        key_h,
+        lip_h,
+        status_bar_h,
+        status_gap,
+    }
+}
+
+// 现代奶油甜品客制化键盘基础色板
+const CHASSIS_TOP: u32 = 0xFFFEFC;
+const CHASSIS_BOTTOM: u32 = 0xF6EDE4;
+const CHASSIS_BORDER: u32 = 0xECDFD3;
+const CHASSIS_LIP_BG: u32 = 0xDDD0C3;
+const CHASSIS_LIP_BORDER: u32 = 0xCEBFB0;
+
+const PLATE_BG: u32 = 0xEAE0D6;
+const PLATE_BORDER: u32 = 0xDFD2C5;
+
+const ALPHA_FACE: u32 = 0xFFFFFF;
+const ALPHA_SKIRT: u32 = 0xE2D5C8;
+const ALPHA_INK: u32 = 0x7A6459;
+
+const MOD_FACE: u32 = 0xF5ECE3;
+const MOD_SKIRT: u32 = 0xD8C7B8;
+const MOD_GLYPH: u32 = 0xA89284;
+
+const ESC_FACE: u32 = 0xFFE3E8;
+const ESC_SKIRT: u32 = 0xE8B7C0;
+const ESC_GLYPH: u32 = 0xC96779;
+
+const ENTER_FACE: u32 = 0xFFE6D9;
+const ENTER_SKIRT: u32 = 0xE6B8A3;
+const ENTER_GLYPH: u32 = 0xBF6E52;
+
+const SPACE_FACE: u32 = 0xFFFDF9;
+const SPACE_SKIRT: u32 = 0xE1D3C6;
+const SPACE_BAR_MARK: u32 = 0xD7C3B2;
+
+// 主题柔光高亮色（按压 100% 时的顶盖 / 侧裙 / 光晕）
+const YIER_GLOW_FACE: u32 = 0xFF8FA6;
+const YIER_GLOW_SKIRT: u32 = 0xDF6580;
+const YIER_GLOW_HALO: u32 = 0xFF8FA6;
+
+const BUBU_GLOW_FACE: u32 = 0xF5A462;
+const BUBU_GLOW_SKIRT: u32 = 0xD67F3C;
+const BUBU_GLOW_HALO: u32 = 0xF5A462;
+
+const SPACE_GLOW_FACE: u32 = 0xFFA68A;
+const SPACE_GLOW_SKIRT: u32 = 0xDE7D60;
+const SPACE_GLOW_HALO: u32 = 0xFFA68A;
+
+const SWEAT_COOL_TINT: u32 = 0x8ACDF7;
+
+/// 渲染现代可爱 3D 奶白 60% 机械键盘（含背光余晖与点击涟漪/星点特效，无任何文字条）。
 pub fn render_mini_keyboard(
     snapshot: &TypingSnapshot,
     width_px: f32,
     show_legends: bool,
+    theme: KeyboardTheme,
 ) -> impl IntoElement {
-    let pad = (width_px * 0.024).clamp(3.0, 7.0);
-    let inner_w = (width_px - pad * 2.0 - 2.0).max(100.0);
-    let gap = if width_px >= 230.0 { 2.0 } else { 1.5 };
-    let key_h = if width_px >= 230.0 {
-        (width_px * 0.056).clamp(13.0, 21.0)
+    let m = keyboard_metrics(width_px);
+    let wide = width_px >= 235.0;
+    let outer_radius = if wide { 14.0 } else { 10.5 };
+    let plate_radius = if wide { 8.5 } else { 6.5 };
+    let plate_inner_w = (m.width - m.outer_pad_x * 2.0 - 2.0 - m.plate_pad * 2.0).max(80.0);
+    let legend_px = if wide {
+        (m.key_h * 0.44).clamp(7.0, 9.0)
     } else {
-        (width_px * 0.054).clamp(8.5, 14.0)
-    };
-    let legend_px = if width_px >= 250.0 {
-        (key_h * 0.46).clamp(7.0, 9.5)
-    } else {
-        (key_h * 0.48).clamp(5.5, 7.5)
-    };
-    let is_sweat = snapshot.tier == TypingTier::Sweat;
-
-    let (badge_bg, badge_ink) = match snapshot.tier {
-        TypingTier::Idle => (0xF5EBDF, 0x70564A),
-        TypingTier::Normal => (0xF6DDD0, 0x9B4937),
-        TypingTier::Fast => (0xF5D2BF, 0x8D3A28),
-        TypingTier::Sweat => (0xC64536, 0xFFFAF3),
-        TypingTier::Cooldown => (0xE5EFF6, 0x3A6888),
+        (m.key_h * 0.44).clamp(5.5, 7.0)
     };
 
-    let kps_text = if snapshot.kps >= 0.3 {
-        format!("{:.1} 键/秒", snapshot.kps)
-    } else {
-        "同步就绪".to_string()
+    // 顶部极简 2.5px 柔光状态灯丝（纯视觉微光，零文字）
+    let (led_color, led_glow_alpha, led_w_ratio) = match snapshot.tier {
+        TypingTier::Idle => (0xE5D7CA, 0.0, 0.16),
+        TypingTier::Normal => {
+            let c = match theme {
+                KeyboardTheme::Yier => 0xF8A8B8,
+                KeyboardTheme::Bubu => 0xF4B782,
+                KeyboardTheme::DuoShared => 0xF7B099,
+            };
+            (c, 0.25, 0.24)
+        }
+        TypingTier::Fast => {
+            let c = match theme {
+                KeyboardTheme::Yier => 0xFF8AA2,
+                KeyboardTheme::Bubu => 0xF59F58,
+                KeyboardTheme::DuoShared => 0xFB987C,
+            };
+            (c, 0.45, 0.34)
+        }
+        TypingTier::Sweat => (SWEAT_COOL_TINT, 0.65, 0.44),
+        TypingTier::Cooldown => (0xA9DBFA, 0.35, 0.28),
     };
 
+    // 构建按键点击柔光涟漪 & 漂浮星尘覆盖层
+    let mut fx_elements = Vec::new();
+    for ripple in &snapshot.ripples {
+        if let Some((row_idx, col_idx, start_u, width_u)) = key_layout_pos(ripple.key) {
+            let row_len = KEYBOARD_ROWS[row_idx].len();
+            let row_usable_w =
+                (plate_inner_w - m.gap * (row_len.saturating_sub(1) as f32)).max(60.0);
+            let unit_px = row_usable_w / 15.0;
+
+            let cx = m.plate_pad + col_idx as f32 * m.gap + (start_u + width_u * 0.5) * unit_px;
+            let cy = m.plate_pad + row_idx as f32 * (m.key_h + m.gap) + m.key_h * 0.5;
+
+            let p = ripple.progress.clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - p).powi(3);
+            let fade = (1.0 - p).powi(2);
+
+            let (_, _, base_halo) = key_glow_palette(ripple.key, theme, snapshot.tier);
+            let ring_d = m.key_h * (0.72 + 1.45 * ease);
+            let ring_alpha = (fade * 0.72).clamp(0.0, 1.0);
+
+            // 1. 柔和扩散微光环
+            fx_elements.push(
+                div()
+                    .absolute()
+                    .left(px(cx - ring_d * 0.5))
+                    .top(px(cy - ring_d * 0.5))
+                    .size(px(ring_d))
+                    .rounded_full()
+                    .bg(rgb_with_alpha(base_halo, fade * 0.14))
+                    .border_1()
+                    .border_color(rgb_with_alpha(base_halo, ring_alpha))
+                    .into_any_element(),
+            );
+
+            // 2. 两颗轻盈上浮微光星尘小珠
+            let seed = ripple.seq;
+            let dir_a = if seed.is_multiple_of(2) { -1.0 } else { 1.0 };
+            let spread_a = ((seed % 5) as f32 * 0.18 + 0.35) * dir_a;
+            let lift_scale = if wide { 1.0 } else { 0.78 };
+
+            let p1_x = cx + spread_a * 11.0 * ease * lift_scale;
+            let p1_y = cy - (4.0 + 15.0 * ease) * lift_scale;
+            let p1_size = (if wide { 3.4 } else { 2.6 }) * (1.0 - 0.35 * p);
+            fx_elements.push(
+                div()
+                    .absolute()
+                    .left(px(p1_x - p1_size * 0.5))
+                    .top(px(p1_y - p1_size * 0.5))
+                    .size(px(p1_size))
+                    .rounded_full()
+                    .bg(rgb_with_alpha(base_halo, (fade * 0.92).clamp(0.0, 1.0)))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(base_halo, fade * 0.65))
+                            .blur_radius(px(4.0)),
+                    ])
+                    .into_any_element(),
+            );
+
+            let p2_x = cx - spread_a * 8.5 * ease * lift_scale;
+            let p2_y = cy - (2.0 + 10.5 * ease) * lift_scale;
+            let p2_size = (if wide { 2.4 } else { 1.9 }) * (1.0 - 0.3 * p);
+            fx_elements.push(
+                div()
+                    .absolute()
+                    .left(px(p2_x - p2_size * 0.5))
+                    .top(px(p2_y - p2_size * 0.5))
+                    .size(px(p2_size))
+                    .rounded_full()
+                    .bg(rgb_with_alpha(0xFFFFFF, (fade * 0.95).clamp(0.0, 1.0)))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(base_halo, fade * 0.7))
+                            .blur_radius(px(3.5)),
+                    ])
+                    .into_any_element(),
+            );
+        }
+    }
+
+    // 底层 3D 机身厚托盘 + 柔美双层悬空阴影
     div()
-        .w(px(width_px))
-        .p(px(pad))
-        .rounded(px(if width_px >= 230.0 { 11.0 } else { 9.0 }))
-        .bg(rgb(CASE_BG))
+        .w(px(m.width))
+        .pb(px(m.lip_h))
+        .rounded(px(outer_radius))
+        .rounded_smoothing(0.6)
+        .bg(rgb(CHASSIS_LIP_BG))
         .border_1()
-        .border_color(rgb(CASE_BORDER))
-        .shadow_sm()
-        .flex()
-        .flex_col()
-        .gap(px(if width_px >= 230.0 { 3.5 } else { 2.5 }))
-        // 5 行标准 60% 键帽区
+        .border_color(rgb(CHASSIS_LIP_BORDER))
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(5.0), rgba(0x52372824))
+                .blur_radius(px(11.0))
+                .spread_radius(px(0.0)),
+            BoxShadow::new(px(0.0), px(1.5), rgba(0x52372816))
+                .blur_radius(px(3.0))
+                .spread_radius(px(0.0)),
+        ])
+        // 上层奶油白亮面机身面板
         .child(
             div()
                 .w_full()
-                .p(px(2.0))
-                .rounded(px(6.0))
-                .bg(rgb(PLATE_BG))
+                .px(px(m.outer_pad_x))
+                .pt(px(m.outer_pad_top))
+                .pb(px(m.outer_pad_bottom))
+                .rounded(px(outer_radius - 1.0))
+                .rounded_smoothing(0.6)
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(CHASSIS_TOP), 0.0),
+                    linear_color_stop(rgb(CHASSIS_BOTTOM), 1.0),
+                ))
+                .border_1()
+                .border_color(rgb(CHASSIS_BORDER))
                 .flex()
                 .flex_col()
-                .gap(px(gap))
-                .children(KEYBOARD_ROWS.into_iter().map(|row| {
-                    let key_count = row.len();
-                    let usable_w = (inner_w - 4.0 - gap * (key_count.saturating_sub(1) as f32))
-                        .max(80.0);
-                    let unit_px = usable_w / 15.0;
-
+                .items_center()
+                .gap(px(m.status_gap))
+                // 顶部极简 2.5px 状态呼吸光丝（无任何文字）
+                .child(
+                    div()
+                        .w(px((m.width * led_w_ratio).round()))
+                        .h(px(m.status_bar_h))
+                        .rounded_full()
+                        .bg(rgb(led_color))
+                        .when(led_glow_alpha > 0.01, |bar| {
+                            bar.shadow(vec![
+                                BoxShadow::new(
+                                    px(0.0),
+                                    px(0.0),
+                                    rgb_with_alpha(led_color, led_glow_alpha),
+                                )
+                                .blur_radius(px(6.0))
+                                .spread_radius(px(0.5)),
+                            ])
+                        }),
+                )
+                // 内凹定位板 + 5 行 60% 3D 键帽 + 点击微光波纹覆盖层
+                .child(
                     div()
                         .w_full()
-                        .h(px(key_h))
+                        .relative()
+                        .p(px(m.plate_pad))
+                        .rounded(px(plate_radius))
+                        .rounded_smoothing(0.5)
+                        .bg(rgb(PLATE_BG))
+                        .border_1()
+                        .border_color(rgb(PLATE_BORDER))
+                        .shadow(vec![
+                            BoxShadow::new(px(0.0), px(1.5), rgba(0x5B3F2E1A))
+                                .blur_radius(px(2.5))
+                                .inset(),
+                        ])
                         .flex()
-                        .items_center()
-                        .gap(px(gap))
-                        .children(row.iter().map(|spec| {
-                            render_keycap(
-                                spec,
-                                unit_px,
-                                key_h,
-                                legend_px,
-                                show_legends,
-                                snapshot.active_keys.contains(&spec.id),
-                                snapshot.held_keys.contains(&spec.id),
-                                is_sweat,
-                            )
+                        .flex_col()
+                        .gap(px(m.gap))
+                        .children(KEYBOARD_ROWS.into_iter().map(|row| {
+                            let key_count = row.len();
+                            let usable_w = (plate_inner_w
+                                - m.gap * (key_count.saturating_sub(1) as f32))
+                                .max(60.0);
+                            let unit_px = usable_w / 15.0;
+
+                            div()
+                                .w_full()
+                                .h(px(m.key_h))
+                                .flex()
+                                .items_center()
+                                .gap(px(m.gap))
+                                .children(row.iter().map(|spec| {
+                                    let held = snapshot.held_keys.contains(&spec.id);
+                                    let glow = snapshot
+                                        .key_glow
+                                        .get(&spec.id)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    render_keycap(
+                                        spec,
+                                        unit_px,
+                                        m.key_h,
+                                        legend_px,
+                                        show_legends,
+                                        held,
+                                        glow,
+                                        theme,
+                                        snapshot.tier,
+                                    )
+                                }))
                         }))
-                })),
-        )
-        // 底部边框极简状态条（当前手速等级 + 实时 KPS）
-        .child(
-            div()
-                .w_full()
-                .px(px(3.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .font_family("Microsoft YaHei UI")
-                .child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded_full()
-                        .bg(rgb(badge_bg))
-                        .text_size(px(if width_px >= 230.0 { 10.0 } else { 9.0 }))
-                        .line_height(px(if width_px >= 230.0 { 13.0 } else { 11.5 }))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(badge_ink))
-                        .child(snapshot.tier.badge_label()),
-                )
-                .child(
-                    div()
-                        .font_family("Consolas")
-                        .text_size(px(if width_px >= 230.0 { 10.0 } else { 9.0 }))
-                        .line_height(px(if width_px >= 230.0 { 13.0 } else { 11.5 }))
-                        .text_color(rgb(if is_sweat { 0xB03729 } else { 0x6D5246 }))
-                        .child(kps_text),
+                        .children(fx_elements),
                 ),
         )
 }
@@ -144,66 +365,222 @@ fn render_keycap(
     key_h: f32,
     legend_px: f32,
     show_legends: bool,
-    lit: bool,
     held: bool,
-    is_sweat: bool,
+    glow: f32,
+    theme: KeyboardTheme,
+    tier: TypingTier,
 ) -> impl IntoElement {
-    let w = (spec.width_units * unit_px).max(4.0);
-    let (bg, border, text_color) = if lit {
-        if is_sweat {
-            (KEY_SWEAT_ACTIVE_BG, KEY_SWEAT_ACTIVE_BORDER, KEY_ACTIVE_TEXT)
-        } else {
-            (KEY_ACTIVE_BG, KEY_ACTIVE_BORDER, KEY_ACTIVE_TEXT)
-        }
-    } else if spec.is_modifier {
-        (KEY_MOD_BG, KEY_BORDER, KEY_TEXT)
+    let w = (spec.width_units * unit_px).max(4.5);
+    let glow_clamped = glow.clamp(0.0, 1.0);
+    let press_depth = if held {
+        1.0
     } else {
-        (KEY_ALPHA_BG, KEY_BORDER, KEY_TEXT)
+        (glow_clamped * 1.15).clamp(0.0, 1.0) * 0.72
     };
 
-    let press_shift = if held {
-        1.4
-    } else if lit {
-        0.9
-    } else {
-        0.0
+    // 静息马卡龙色板（草莓 Esc + 蜜桃 Enter + 燕麦修饰键 + 奶白主键）
+    let (rest_face, rest_skirt, rest_ink) = match spec.id {
+        KeyId::Esc => (ESC_FACE, ESC_SKIRT, ESC_GLYPH),
+        KeyId::Enter => (ENTER_FACE, ENTER_SKIRT, ENTER_GLYPH),
+        KeyId::Space => (SPACE_FACE, SPACE_SKIRT, SPACE_BAR_MARK),
+        _ if spec.is_modifier => (MOD_FACE, MOD_SKIRT, MOD_GLYPH),
+        _ => (ALPHA_FACE, ALPHA_SKIRT, ALPHA_INK),
     };
 
-    // 迷你单熊键盘仅在键帽足够宽时显示单字符，避免 10px 键帽挤出乱码
-    let label_opt = if show_legends {
-        if spec.label.len() <= 2 || w >= 20.0 {
-            Some(spec.label)
-        } else {
-            None
-        }
-    } else if !spec.is_modifier && spec.label.len() == 1 && w >= 9.0 {
-        Some(spec.label)
-    } else {
-        None
-    };
+    let (glow_face, glow_skirt, glow_halo) = key_glow_palette(spec.id, theme, tier);
 
+    // 随余晖强度平滑插值键帽顶盖与侧裙色，松手柔和渐隐无生硬跳闪
+    let face_hex = lerp_rgb(rest_face, glow_face, glow_clamped);
+    let skirt_hex = lerp_rgb(rest_skirt, glow_skirt, glow_clamped);
+    let ink_hex = lerp_rgb(rest_ink, 0xFFFFFF, (glow_clamped * 1.35).clamp(0.0, 1.0));
+
+    let radius = if key_h >= 14.0 { 4.2 } else { 3.0 };
+    let max_skirt = if key_h >= 14.0 { 2.4 } else { 1.7 };
+    let travel = max_skirt * 0.78 * press_depth;
+    let face_h = (key_h - max_skirt).max(4.0);
+
+    // 构造键帽表面标识（零乱码：字母区宽版显示清晰单字符，功能键用精致纯几何微标）
+    let cap_mark = build_keycap_mark(spec, w, key_h, legend_px, show_legends, ink_hex, glow_clamped);
+
+    // 固定高度键位槽：底层露出圆润 3D 键帽侧裙，上层亮面顶盖随按键真实下压
     div()
         .w(px(w))
-        .h(px((key_h - press_shift).max(4.0)))
-        .mt(px(press_shift))
-        .rounded(px(if key_h >= 13.0 { 3.5 } else { 2.5 }))
-        .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(border))
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .when_some(label_opt, |cap, label| {
-            cap.font_family("Consolas")
-                .text_size(px(legend_px))
-                .line_height(px(legend_px + 1.0))
-                .font_weight(if lit {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(text_color))
-                .child(label)
+        .h(px(key_h))
+        .relative()
+        .rounded(px(radius))
+        .rounded_smoothing(0.5)
+        .bg(rgb(skirt_hex))
+        .when(glow_clamped > 0.06, |slot| {
+            slot.shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    rgb_with_alpha(glow_halo, glow_clamped * 0.58),
+                )
+                .blur_radius(px(if key_h >= 14.0 { 7.5 } else { 5.5 } * glow_clamped))
+                .spread_radius(px(0.8 * glow_clamped)),
+            ])
         })
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(travel))
+                .h(px(face_h))
+                .rounded(px(radius))
+                .rounded_smoothing(0.5)
+                .bg(rgb(face_hex))
+                .border_t_1()
+                .border_color(rgb_with_alpha(
+                    0xFFFFFF,
+                    if glow_clamped > 0.2 { 0.42 } else { 0.85 },
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .when_some(cap_mark, |face, mark| face.child(mark)),
+        )
+}
+
+fn build_keycap_mark(
+    spec: &KeySpec,
+    w: f32,
+    key_h: f32,
+    legend_px: f32,
+    show_legends: bool,
+    ink_hex: u32,
+    glow: f32,
+) -> Option<gpui::AnyElement> {
+    match spec.id {
+        // 空格键：居中一颗圆润客制化极简小横杠（不写笨重的 Space 字样）
+        KeyId::Space => {
+            let bar_w = (w * 0.24).clamp(10.0, 26.0);
+            let bar_h = if key_h >= 14.0 { 2.0 } else { 1.6 };
+            Some(
+                div()
+                    .w(px(bar_w))
+                    .h(px(bar_h))
+                    .rounded_full()
+                    .bg(rgb(ink_hex))
+                    .into_any_element(),
+            )
+        }
+        // Esc：草莓粉键帽中央一颗精致小圆点
+        KeyId::Esc => {
+            let dot = if key_h >= 14.0 { 3.6 } else { 2.6 };
+            Some(
+                div()
+                    .size(px(dot))
+                    .rounded_full()
+                    .bg(rgb(ink_hex))
+                    .into_any_element(),
+            )
+        }
+        // Enter：蜜桃粉键帽中央极简圆润回车小横条 + 折点（纯几何零缺字）
+        KeyId::Enter => {
+            let bar_w = (w * 0.34).clamp(6.0, 12.0);
+            let bar_h = if key_h >= 14.0 { 2.2 } else { 1.6 };
+            Some(
+                div()
+                    .w(px(bar_w))
+                    .h(px(bar_h))
+                    .rounded_full()
+                    .bg(rgb(ink_hex))
+                    .into_any_element(),
+            )
+        }
+        // Backspace / 其余修饰键：极简圆润短横线（完全像高定无刻/符号客制化键帽，绝不裁切或乱码）
+        _ if spec.is_modifier => {
+            if !show_legends {
+                return None;
+            }
+            let bar_w = (w * 0.32).clamp(4.5, 11.0);
+            let bar_h = if key_h >= 14.0 { 1.8 } else { 1.4 };
+            Some(
+                div()
+                    .w(px(bar_w))
+                    .h(px(bar_h))
+                    .rounded_full()
+                    .bg(rgb(ink_hex))
+                    .into_any_element(),
+            )
+        }
+        // 常规主键：宽版显示清晰单字符；单熊迷你版在 F/J 显示极简盲打定位点，整体干干净净像果冻键帽
+        _ => {
+            if show_legends && spec.label.len() == 1 && w >= 11.0 {
+                Some(
+                    div()
+                        .font_family("Segoe UI")
+                        .text_size(px(legend_px))
+                        .line_height(px(legend_px + 1.0))
+                        .font_weight(if glow > 0.35 {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
+                        .text_color(rgb(ink_hex))
+                        .child(spec.label)
+                        .into_any_element(),
+                )
+            } else if !show_legends && matches!(spec.id, KeyId::F | KeyId::J) {
+                Some(
+                    div()
+                        .w(px(3.2))
+                        .h(px(1.4))
+                        .rounded_full()
+                        .bg(rgb(if glow > 0.35 { 0xFFFFFF } else { 0xCBB7A7 }))
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn key_glow_palette(key: KeyId, theme: KeyboardTheme, tier: TypingTier) -> (u32, u32, u32) {
+    let (mut face, mut skirt, mut halo) = match theme {
+        KeyboardTheme::Yier => (YIER_GLOW_FACE, YIER_GLOW_SKIRT, YIER_GLOW_HALO),
+        KeyboardTheme::Bubu => (BUBU_GLOW_FACE, BUBU_GLOW_SKIRT, BUBU_GLOW_HALO),
+        KeyboardTheme::DuoShared => {
+            if key == KeyId::Space {
+                (SPACE_GLOW_FACE, SPACE_GLOW_SKIRT, SPACE_GLOW_HALO)
+            } else if key.is_left_side() {
+                (YIER_GLOW_FACE, YIER_GLOW_SKIRT, YIER_GLOW_HALO)
+            } else {
+                (BUBU_GLOW_FACE, BUBU_GLOW_SKIRT, BUBU_GLOW_HALO)
+            }
+        }
+    };
+
+    // 60s+ 持续输入微汗档：轻微融一点清透沁爽淡蓝柔光，高级克制绝不刺眼
+    if tier == TypingTier::Sweat {
+        face = lerp_rgb(face, SWEAT_COOL_TINT, 0.20);
+        skirt = lerp_rgb(skirt, 0x5BA8DA, 0.20);
+        halo = lerp_rgb(halo, SWEAT_COOL_TINT, 0.28);
+    }
+
+    (face, skirt, halo)
+}
+
+fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xFF) as f32;
+    let ag = ((a >> 8) & 0xFF) as f32;
+    let ab = (a & 0xFF) as f32;
+    let br = ((b >> 16) & 0xFF) as f32;
+    let bg = ((b >> 8) & 0xFF) as f32;
+    let bb = (b & 0xFF) as f32;
+
+    let r = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
+    let g = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
+    let bl = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | bl
+}
+
+fn rgb_with_alpha(hex: u32, alpha: f32) -> Rgba {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    rgba((hex << 8) | a)
 }

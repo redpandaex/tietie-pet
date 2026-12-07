@@ -109,6 +109,7 @@ frames = [
     "sprites/yier/type_sweat_02.png",
     "sprites/yier/type_sweat_03.png",
     "sprites/yier/type_sweat_04.png",
+    "sprites/yier/type_sweat_05.png",
 ]
 
 [characters.bubu]
@@ -212,6 +213,7 @@ frames = [
     "sprites/bubu/type_sweat_02.png",
     "sprites/bubu/type_sweat_03.png",
     "sprites/bubu/type_sweat_04.png",
+    "sprites/bubu/type_sweat_05.png",
 ]
 
 [duo.clips.hug]

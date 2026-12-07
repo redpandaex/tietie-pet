@@ -1,7 +1,8 @@
-//! 双熊共用键盘浮窗（一二管左半区 + 布布管右半区 + 宽版 60% 实体机械键盘）。
+//! 双熊共用键盘浮窗（一二左半区 + 布布右半区 + 现代奶白 3D 60% 实体机械键盘）。
 //!
-//! - 60 FPS 读取 Win32 Raw Input 实时按键快照：真实键帽同步高亮下沉，双熊手掌同步拍击；
-//! - 打字加速切换专注皱眉，超过 6.5 键/秒触发狂飙爆汗（`>_<` + 汗滴 + 微震动），停手自动播擦汗缓气帧；
+//! - 一二与布布并排采用 Bongo Cat 趴键盘构图，平直胸口紧贴键盘上沿，两只熊独立响应左右半区与空格同步拍键；
+//! - 60 FPS 驱动 3D 键帽下沉行程、320ms 平滑背光余晖（一二草莓粉光 / 布布蜂蜜杏光）与键心微光涟漪/星尘粒子；
+//! - 连续输入满 35s 切克制专注眉眼、满 60s 轻挂 1 滴透亮淡蓝小汗珠、停手自动播温柔弯眼缓气休息帧，全程零冗余说明文字；
 //! - 支持左键拖动自由摆放桌面位置、左键轻点双熊摸头、右键呼出伴生面板、实时缩放与防打扰穿透。
 
 use std::time::{Duration, Instant};
@@ -10,17 +11,17 @@ use gpui::{
     Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
     size,
 };
-use tietie_core::{Facing, TypingTier, WorkArea};
+use tietie_core::{BearKind, Facing, TypingTier, WorkArea};
 
-use crate::keyboard_ui::render_mini_keyboard;
+use crate::keyboard_ui::{KeyboardTheme, keyboard_metrics, render_mini_keyboard};
 use crate::platform::{self, NativeWindowHandle, PhysicalPoint, RawKeyboardMonitor};
 use crate::sprites::SpriteCache;
 use crate::state;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
-pub const DUO_TYPING_BASE_W: f32 = 312.0;
-pub const DUO_TYPING_BASE_H: f32 = 276.0;
+pub const DUO_TYPING_BASE_W: f32 = 332.0;
+pub const DUO_TYPING_BASE_H: f32 = 272.0;
 
 #[derive(Debug, Clone, Copy)]
 enum PointerState {
@@ -82,8 +83,8 @@ impl DuoTypingOverlayView {
             dpi_scale,
             click_through,
             pointer: PointerState::Idle,
-            bubble: Some("双熊共用键盘已就绪，开始打字吧~".to_string()),
-            bubble_remaining: 3.0,
+            bubble: None,
+            bubble_remaining: 0.0,
             elapsed: 0.0,
             last_tick: Instant::now(),
         };
@@ -130,7 +131,7 @@ impl DuoTypingOverlayView {
         let new_h = (DUO_TYPING_BASE_H * self.scale).round();
         let max_x = (self.work_area.right() - new_w).max(self.work_area.left);
         self.x = (prev_center_x - new_w * 0.5).clamp(self.work_area.left, max_x);
-        self.y = self.work_area.bottom() - new_h + (6.0 * self.scale).round();
+        self.y = self.work_area.bottom() - new_h + (8.0 * self.scale).round();
 
         window.resize(size(px(new_w), px(new_h)));
         if let Some(handle) = self.native_handle {
@@ -154,14 +155,14 @@ impl DuoTypingOverlayView {
         self.work_area = work_area;
         let w = (DUO_TYPING_BASE_W * self.scale).round();
         let h = (DUO_TYPING_BASE_H * self.scale).round();
-        self.x = (work_area.right() - w - 24.0).max(work_area.left + 16.0);
-        self.y = work_area.bottom() - h + (6.0 * self.scale).round();
+        self.x = (work_area.right() - w - 20.0).max(work_area.left + 16.0);
+        self.y = work_area.bottom() - h + (8.0 * self.scale).round();
         if let Some(handle) = self.native_handle {
             let (_, dpi) = platform::work_area_for_window(handle);
             self.dpi_scale = dpi;
             platform::move_window_logical(handle, self.x, self.y, dpi, true);
         }
-        self.show_bubble("已回到任务栏上方 ✓", 2.0, cx);
+        cx.notify();
     }
 
     fn on_left_mouse_down(
@@ -185,7 +186,6 @@ impl DuoTypingOverlayView {
                 start_y: self.y,
             };
         } else {
-            self.show_bubble("双熊加油打字中♡", 2.0, cx);
             cx.defer(state::record_pat);
         }
     }
@@ -204,7 +204,10 @@ impl DuoTypingOverlayView {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
+        let dt = now
+            .duration_since(self.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
         self.last_tick = now;
         self.elapsed += dt;
 
@@ -224,8 +227,8 @@ impl DuoTypingOverlayView {
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
-                    self.bubble = Some("一起码字效率翻倍♡".to_string());
-                    self.bubble_remaining = 2.0;
+                    self.bubble = Some("一起贴贴码字♡".to_string());
+                    self.bubble_remaining = 1.8;
                     cx.defer(state::record_pat);
                 } else if let Some(cur) = platform::cursor_pos_physical() {
                     let dx = (cur.x - start_cursor.x) as f32 / self.dpi_scale.max(0.5);
@@ -282,27 +285,48 @@ impl DuoTypingOverlayView {
 impl Render for DuoTypingOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.raw_keyboard.snapshot();
-        let frame_image = self
+        let yier_image = self
             .sprites
-            .duo_typing_clip(snap.duo_clip)
-            .map(|clip| clip.frame(snap.duo_frame, Facing::Right));
+            .clip(BearKind::Yier, snap.duo_yier_clip)
+            .frame(snap.duo_yier_frame, Facing::Right);
+        let bubu_image = self
+            .sprites
+            .clip(BearKind::Bubu, snap.duo_bubu_clip)
+            .frame(snap.duo_bubu_frame, Facing::Right);
 
-        let sprite_w = (264.0 * self.scale).round();
-        let sprite_h = (176.0 * self.scale).round();
-        let kb_w = (292.0 * self.scale).round();
+        let win_w = (DUO_TYPING_BASE_W * self.scale).round();
+        let kb_w = (302.0 * self.scale).round();
+        let kb_m = keyboard_metrics(kb_w);
+        let shadow_pad_b = (14.0 * self.scale).round();
 
-        // 随真实击键脉冲微弹，狂飙爆汗档叠加高频轻微颤动
-        let press_dip = snap.press_pulse * 2.4 * self.scale;
-        let sweat_shake = if snap.tier == TypingTier::Sweat {
-            (self.elapsed * 44.0).sin() * 1.9 * self.scale
-        } else {
-            0.0
+        // 两只小熊各自 138px（不透明体宽约 105px），中心相距 122px 紧挨趴在宽版键盘后方
+        let bear_size = (138.0 * self.scale).round();
+        let pair_half_span = 61.0 * self.scale;
+        let win_cx = win_w * 0.5;
+        let yier_left = (win_cx - pair_half_span - bear_size * 0.5).round();
+        let bubu_left = (win_cx + pair_half_span - bear_size * 0.5).round();
+
+        // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到键盘上沿内 2px
+        let torso_from_bottom = bear_size * (20.0 / 256.0);
+        let base_bear_bottom =
+            shadow_pad_b + kb_m.total_height - 2.0 * self.scale - torso_from_bottom;
+
+        // 按键时向下轻拍（正脉冲降低 bottom），同侧回弹微抬，待机双熊错峰轻柔呼吸（无鬼畜抖动）
+        let (yier_breath, bubu_breath) = match snap.tier {
+            TypingTier::Idle => (
+                (self.elapsed * 2.3).sin() * 1.0 * self.scale,
+                (self.elapsed * 2.3 + 0.9).sin() * 1.0 * self.scale,
+            ),
+            TypingTier::Sweat => (
+                (self.elapsed * 3.1).sin() * 0.55 * self.scale,
+                (self.elapsed * 3.1 + 0.8).sin() * 0.55 * self.scale,
+            ),
+            _ => (0.0, 0.0),
         };
-        let breath_h = if snap.tier == TypingTier::Idle {
-            (self.elapsed * 2.6).sin() * 1.4
-        } else {
-            0.0
-        };
+        let yier_bottom =
+            (base_bear_bottom - snap.duo_yier_pulse * 1.9 * self.scale + yier_breath).max(0.0);
+        let bubu_bottom =
+            (base_bear_bottom - snap.duo_bubu_pulse * 1.9 * self.scale + bubu_breath).max(0.0);
 
         let opacity = if self.click_through { 0.74 } else { 1.0 };
 
@@ -310,36 +334,45 @@ impl Render for DuoTypingOverlayView {
             .id("duo-typing-overlay")
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_end()
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            // 下层：现代奶白 3D 宽版 60% 机械键盘（左半区草莓粉光 + 右半区蜂蜜杏光 + 涟漪星尘）
             .child(
                 div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(shadow_pad_b))
                     .opacity(opacity)
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .pb(px(4.0))
-                    // 上层：双熊正面打字与流汗原画（底部微微贴近键盘上沿）
-                    .when_some(frame_image, |col, image| {
-                        col.child(
-                            div()
-                                .w(px(sprite_w))
-                                .h(px((sprite_h + breath_h).max(80.0)))
-                                .ml(px(sweat_shake))
-                                .mb(px((-14.0 * self.scale + press_dip).min(0.0)))
-                                .flex()
-                                .items_end()
-                                .justify_center()
-                                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
-                        )
-                    })
-                    // 下层：宽版 60% 实体机械键盘（真实键帽实时同步亮灯）
-                    .child(render_mini_keyboard(&snap, kb_w, true)),
+                    .justify_center()
+                    .child(render_mini_keyboard(
+                        &snap,
+                        kb_w,
+                        true,
+                        KeyboardTheme::DuoShared,
+                    )),
+            )
+            // 上层左侧：一二（独立控制左半区与空格内侧爪，拍下时小爪自然跨过键盘上沿）
+            .child(
+                div()
+                    .absolute()
+                    .left(px(yier_left))
+                    .bottom(px(yier_bottom))
+                    .size(px(bear_size))
+                    .opacity(opacity)
+                    .child(img(yier_image).size_full().object_fit(ObjectFit::Contain)),
+            )
+            // 上层右侧：布布（独立控制右半区与空格内侧爪）
+            .child(
+                div()
+                    .absolute()
+                    .left(px(bubu_left))
+                    .bottom(px(bubu_bottom))
+                    .size(px(bear_size))
+                    .opacity(opacity)
+                    .child(img(bubu_image).size_full().object_fit(ObjectFit::Contain)),
             )
             .when_some(self.bubble.clone(), |root, text| {
                 root.child(
@@ -353,16 +386,16 @@ impl Render for DuoTypingOverlayView {
                         .child(
                             div()
                                 .px(px(10.0))
-                                .py(px(3.5))
+                                .py(px(3.0))
                                 .rounded_full()
-                                .bg(rgb(0xFFF5E9))
+                                .bg(rgb(0xFFFBF6))
                                 .border_1()
-                                .border_color(rgb(0xD5AF96))
+                                .border_color(rgb(0xE8D4C4))
                                 .shadow_sm()
                                 .font_family("Microsoft YaHei UI")
-                                .text_size(px(11.5))
-                                .line_height(px(15.0))
-                                .text_color(rgb(0x3C2922))
+                                .text_size(px(11.0))
+                                .line_height(px(14.5))
+                                .text_color(rgb(0x5C4338))
                                 .child(text),
                         ),
                 )

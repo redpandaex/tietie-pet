@@ -50,6 +50,12 @@ fn main() -> Result<()> {
             }
             import_typing_upgrade_pack(Path::new(&args[2]), Path::new(&args[3]))
         }
+        "import_typing_bongo" => {
+            if args.len() < 4 {
+                bail!("Usage: sprite_cutter import_typing_bongo <sheets_dir> <assets_dir>");
+            }
+            import_typing_bongo_pack(Path::new(&args[2]), Path::new(&args[3]))
+        }
         other => bail!("unknown subcommand: {other}"),
     }
 }
@@ -310,6 +316,235 @@ fn import_typing_upgrade_pack(sheets_dir: &Path, assets_dir: &Path) -> Result<()
         assets_dir.display()
     );
     Ok(())
+}
+
+/// 导入 4 张 Bongo Cat 上半身趴键盘四宫格原图（`yier/bubu` 各 2 张 `2×2`），
+/// 通过固定参考系锁死头部与平直胸口截断线 `y=236`（拍键小爪自然向下探出至 `y≈244`），
+/// 并利用零位移同源像素精确合成完整的 3 档打字帧（每只熊 13 帧：
+/// `type_normal` 4 帧、`type_fast` 专注无汗 4 帧、`type_sweat` 恒定微汗 5 帧），实现零头抖、零汗珠闪烁。
+fn import_typing_bongo_pack(sheets_dir: &Path, assets_dir: &Path) -> Result<()> {
+    let load_2x2 = |name: &str| -> Result<[RgbaImage; 4]> {
+        let path = sheets_dir.join(name);
+        let src = image::open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?
+            .to_rgba8();
+        let (w, h) = src.dimensions();
+        let hw = w / 2;
+        let hh = h / 2;
+        Ok([
+            clean_background(&image::imageops::crop_imm(&src, 0, 0, hw, hh).to_image()),
+            clean_background(&image::imageops::crop_imm(&src, hw, 0, w - hw, hh).to_image()),
+            clean_background(&image::imageops::crop_imm(&src, 0, hh, hw, h - hh).to_image()),
+            clean_background(&image::imageops::crop_imm(&src, hw, hh, w - hw, h - hh).to_image()),
+        ])
+    };
+
+    for bear in ["yier", "bubu"] {
+        let out_dir = assets_dir.join("sprites").join(bear);
+        let normal = load_2x2(&format!("{bear}-desk-normal.png"))?;
+        let sweat = load_2x2(&format!("{bear}-desk-sweat.png"))?;
+
+        let (min_x, min_y, max_x, _max_y) = alpha_bbox(&normal[0], 30)
+            .with_context(|| format!("{bear}-desk-normal.png cell 0 is empty"))?;
+        let ref_cx = (min_x + max_x) as f32 * 0.5;
+        let ref_torso_y = measure_torso_cutoff_y(&normal[0], ref_cx as u32) as f32;
+        let body_w = (max_x - min_x).max(1) as f32;
+        let torso_h = (ref_torso_y - min_y as f32).max(1.0);
+
+        // 统一缩放比例：平直胸口截断线锁死在 y=236，头顶留白约 40px，拍爪下探至 y≈244（安全位于 256 画布内）
+        let scale = (196.0 / torso_h).min(216.0 / body_w);
+
+        // 从同源帧差值精准提取汗珠区域与专注小斜眉区域
+        let sweat_rect = find_diff_bbox(&sweat[2], &sweat[0], 120, 520, 120, 360, 60, 5);
+        let brow_rect = find_diff_bbox(&sweat[0], &normal[1], 150, 480, 200, 360, 60, 4);
+
+        // 1. type_normal (0=抬手待机, 1=右爪拍, 2=左爪拍, 3=双爪拍)
+        let normal_frames = [&normal[0], &normal[1], &normal[2], &normal[3]];
+
+        // 2. type_fast (专注无汗: 0=专注抬手, 1=专注右拍, 2=专注左拍, 3=专注双拍)
+        let fast_up = if let Some(rect) = brow_rect {
+            copy_rect_pixels(&normal[0], &sweat[0], rect)
+        } else {
+            normal[0].clone()
+        };
+        let fast_both = if let Some(rect) = sweat_rect {
+            copy_rect_pixels(&sweat[2], &sweat[0], rect)
+        } else {
+            normal[3].clone()
+        };
+        let fast_frames = [&fast_up, &sweat[0], &sweat[1], &fast_both];
+
+        // 3. type_sweat (60s+ 恒定微汗: 0=微汗抬手, 1=微汗右拍, 2=微汗左拍, 3=微汗双拍, 4=弯眼缓气休息)
+        let sweat_up = if let Some(rect) = sweat_rect {
+            copy_rect_pixels(&fast_up, &sweat[2], rect)
+        } else {
+            fast_up.clone()
+        };
+        let sweat_right = if let Some(rect) = sweat_rect {
+            copy_rect_pixels(&sweat[0], &sweat[2], rect)
+        } else {
+            sweat[0].clone()
+        };
+        let sweat_left = if let Some(rect) = sweat_rect {
+            copy_rect_pixels(&sweat[1], &sweat[2], rect)
+        } else {
+            sweat[1].clone()
+        };
+        let sweat_frames = [&sweat_up, &sweat_right, &sweat_left, &sweat[2], &sweat[3]];
+
+        for (idx, frame) in normal_frames.iter().enumerate() {
+            save_bongo_frame(
+                frame,
+                ref_cx,
+                ref_torso_y,
+                scale,
+                &out_dir.join(format!("type_normal_{:02}.png", idx + 1)),
+            )?;
+        }
+        for (idx, frame) in fast_frames.iter().enumerate() {
+            save_bongo_frame(
+                frame,
+                ref_cx,
+                ref_torso_y,
+                scale,
+                &out_dir.join(format!("type_fast_{:02}.png", idx + 1)),
+            )?;
+        }
+        for (idx, frame) in sweat_frames.iter().enumerate() {
+            save_bongo_frame(
+                frame,
+                ref_cx,
+                ref_torso_y,
+                scale,
+                &out_dir.join(format!("type_sweat_{:02}.png", idx + 1)),
+            )?;
+        }
+
+        println!(
+            "Imported Bongo typing frames for {bear}: scale={scale:.4}, ref_cx={ref_cx:.1}, torso_y={ref_torso_y:.1}, sweat_rect={sweat_rect:?}, brow_rect={brow_rect:?}"
+        );
+    }
+
+    Ok(())
+}
+
+fn alpha_bbox(img: &RgbaImage, alpha_min: u8) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y).0[3] >= alpha_min {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                found = true;
+            }
+        }
+    }
+    found.then_some((min_x, min_y, max_x + 1, max_y + 1))
+}
+
+fn measure_torso_cutoff_y(img: &RgbaImage, center_x: u32) -> u32 {
+    let (w, h) = img.dimensions();
+    let mut samples = Vec::new();
+    let x_start = center_x.saturating_sub(14);
+    let x_end = (center_x + 14).min(w.saturating_sub(1));
+    for x in x_start..=x_end {
+        for y in (0..h).rev() {
+            if img.get_pixel(x, y).0[3] >= 30 {
+                samples.push(y);
+                break;
+            }
+        }
+    }
+    if samples.is_empty() {
+        return h.saturating_sub(1);
+    }
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_diff_bbox(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    search_x0: u32,
+    search_x1: u32,
+    search_y0: u32,
+    search_y1: u32,
+    threshold: i32,
+    pad: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = a.dimensions();
+    let x1_lim = search_x1.min(w);
+    let y1_lim = search_y1.min(h);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    let mut found = false;
+    for y in search_y0.min(h)..y1_lim {
+        for x in search_x0.min(w)..x1_lim {
+            let pa = a.get_pixel(x, y).0;
+            let pb = b.get_pixel(x, y).0;
+            let diff = (pa[0] as i32 - pb[0] as i32).abs()
+                + (pa[1] as i32 - pb[1] as i32).abs()
+                + (pa[2] as i32 - pb[2] as i32).abs()
+                + (pa[3] as i32 - pb[3] as i32).abs();
+            if diff >= threshold {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                found = true;
+            }
+        }
+    }
+    found.then_some((
+        min_x.saturating_sub(pad),
+        min_y.saturating_sub(pad),
+        (max_x + 1 + pad).min(w),
+        (max_y + 1 + pad).min(h),
+    ))
+}
+
+fn copy_rect_pixels(base: &RgbaImage, patch_src: &RgbaImage, rect: (u32, u32, u32, u32)) -> RgbaImage {
+    let mut out = base.clone();
+    let (x0, y0, x1, y1) = rect;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            out.put_pixel(x, y, *patch_src.get_pixel(x, y));
+        }
+    }
+    out
+}
+
+fn save_bongo_frame(
+    cell: &RgbaImage,
+    ref_cx: f32,
+    ref_torso_y: f32,
+    scale: f32,
+    out_path: &Path,
+) -> Result<()> {
+    let (w, h) = cell.dimensions();
+    // 固定裁剪窗口（完全覆盖头耳与下探小爪），确保 13 帧重采样相位 100% 一致、绝无亚像素抖动
+    let crop_x0 = (ref_cx - 260.0).round().max(0.0) as u32;
+    let crop_y0 = (ref_torso_y - 475.0).round().max(0.0) as u32;
+    let crop_w = 520u32.min(w.saturating_sub(crop_x0));
+    let crop_h = 520u32.min(h.saturating_sub(crop_y0));
+    let sub = image::imageops::crop_imm(cell, crop_x0, crop_y0, crop_w, crop_h).to_image();
+
+    let nw = (crop_w as f32 * scale).round().max(1.0) as u32;
+    let nh = (crop_h as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(&sub, nw, nh, FilterType::Lanczos3);
+
+    let cx_in_resized = (ref_cx - crop_x0 as f32) * scale;
+    let torso_y_in_resized = (ref_torso_y - crop_y0 as f32) * scale;
+    let dx = (OUT_SIZE as f32 * 0.5 - cx_in_resized).round() as i64;
+    let dy = (BASELINE_Y as f32 - torso_y_in_resized).round() as i64;
+
+    let mut canvas = RgbaImage::from_pixel(OUT_SIZE, OUT_SIZE, Rgba([0, 0, 0, 0]));
+    image::imageops::overlay(&mut canvas, &resized, dx, dy);
+    save_png(&canvas, out_path)
 }
 
 /// 寻找前 `top_k` 个最大非透明连通域的合并包围盒，自动忽略飘浮爱心、汗珠、速度线与呼气云。
