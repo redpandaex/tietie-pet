@@ -8,18 +8,24 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
-    size,
+    Context, MouseButton, MouseDownEvent, ObjectFit, ScrollWheelEvent, Window, div, img,
+    prelude::*, px, rgb, size,
 };
 use tietie_core::{BearKind, Facing, TypingTier, WorkArea};
 
 use crate::keyboard_ui::{KeyboardTheme, keyboard_metrics, render_mini_keyboard};
-use crate::platform::{self, NativeWindowHandle, PhysicalPoint, RawKeyboardMonitor};
+use crate::platform::{
+    self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint,
+    RawKeyboardMonitor,
+};
 use crate::sprites::SpriteCache;
 use crate::state;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
+const OCCLUDED_TICK_INTERVAL: Duration = Duration::from_millis(160);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
+const DOCK_SNAP_ABOVE_DIP: f32 = 52.0;
+const DOCK_SNAP_BELOW_DIP: f32 = 64.0;
 pub const DUO_TYPING_BASE_W: f32 = 332.0;
 pub const DUO_TYPING_BASE_H: f32 = 272.0;
 
@@ -30,11 +36,13 @@ enum PointerState {
         start_cursor: PhysicalPoint,
         start_x: f32,
         start_y: f32,
+        start_dpi: f32,
     },
     Dragging {
         start_cursor: PhysicalPoint,
         start_x: f32,
         start_y: f32,
+        start_dpi: f32,
     },
 }
 
@@ -49,6 +57,10 @@ pub struct DuoTypingOverlayView {
     dpi_scale: f32,
     click_through: bool,
     pointer: PointerState,
+    docked_host: Option<DockedWindowTarget>,
+    dock_offset_x: f32,
+    hidden_by_dock_occlusion: bool,
+    dock_poll_counter: u32,
     bubble: Option<String>,
     bubble_remaining: f32,
     elapsed: f32,
@@ -83,6 +95,10 @@ impl DuoTypingOverlayView {
             dpi_scale,
             click_through,
             pointer: PointerState::Idle,
+            docked_host: None,
+            dock_offset_x: 0.0,
+            hidden_by_dock_occlusion: false,
+            dock_poll_counter: 0,
             bubble: None,
             bubble_remaining: 0.0,
             elapsed: 0.0,
@@ -90,13 +106,19 @@ impl DuoTypingOverlayView {
         };
 
         cx.spawn(async move |this, cx| {
+            let mut interval = TICK_INTERVAL;
             loop {
-                cx.background_executor().timer(TICK_INTERVAL).await;
-                let ok = this.update(cx, |view, cx| {
-                    view.tick(cx);
-                });
-                if ok.is_err() {
-                    break;
+                cx.background_executor().timer(interval).await;
+                let res = this.update(cx, |view, cx| view.tick(cx));
+                match res {
+                    Ok(occluded) => {
+                        interval = if occluded {
+                            OCCLUDED_TICK_INTERVAL
+                        } else {
+                            TICK_INTERVAL
+                        };
+                    }
+                    Err(_) => break,
                 }
             }
         })
@@ -123,20 +145,201 @@ impl DuoTypingOverlayView {
         cx.notify();
     }
 
+    fn dock_bounds_x(host_left: f32, host_right: f32, win_w: f32) -> (f32, f32) {
+        let min_x = host_left - win_w * 0.08;
+        let max_x = host_right - win_w * 0.92;
+        if max_x >= min_x {
+            (min_x, max_x)
+        } else {
+            let centered = (host_left + host_right - win_w) * 0.5;
+            (centered, centered)
+        }
+    }
+
+    fn effective_dock_top_y(&self, host_top: f32, work_area: WorkArea) -> f32 {
+        let h = (DUO_TYPING_BASE_H * self.scale).round();
+        let shadow_pad_b = (14.0 * self.scale).round();
+        let top_transparent = 18.0 * self.scale;
+        let min_top = work_area.top + h - shadow_pad_b - top_transparent;
+        host_top.max(min_top)
+    }
+
+    fn clear_dock(&mut self, clamp_into_work_area: bool) {
+        self.docked_host = None;
+        if self.hidden_by_dock_occlusion {
+            self.hidden_by_dock_occlusion = false;
+            if let Some(handle) = self.native_handle {
+                platform::set_window_visible(handle, true);
+            }
+        }
+        if clamp_into_work_area {
+            let w = (DUO_TYPING_BASE_W * self.scale).round();
+            let h = (DUO_TYPING_BASE_H * self.scale).round();
+            let min_x = self.work_area.left;
+            let max_x = (self.work_area.right() - w).max(min_x);
+            let min_y = self.work_area.top;
+            let max_y = (self.work_area.bottom() - h + (8.0 * self.scale).round()).max(min_y);
+            self.x = self.x.clamp(min_x, max_x);
+            self.y = self.y.clamp(min_y, max_y);
+            if let Some(handle) = self.native_handle {
+                platform::move_window_logical(handle, self.x, self.y, self.dpi_scale, false);
+            }
+        }
+    }
+
+    fn try_dock_after_drag(
+        &mut self,
+        origin_dpi: f32,
+        release_cursor: Option<PhysicalPoint>,
+    ) -> bool {
+        let w = (DUO_TYPING_BASE_W * self.scale).round();
+        let h = (DUO_TYPING_BASE_H * self.scale).round();
+        let shadow_pad_b = (14.0 * self.scale).round();
+        let actual_dpi = self
+            .native_handle
+            .map(|handle| platform::work_area_for_window(handle).1)
+            .unwrap_or(origin_dpi)
+            .max(0.5);
+        let origin_phys_x = (self.x * origin_dpi).round() as i32;
+        let origin_phys_y = (self.y * origin_dpi).round() as i32;
+        let foot_x_phys = origin_phys_x + (w * 0.5 * actual_dpi).round() as i32;
+        let foot_y_phys = origin_phys_y + ((h - shadow_pad_b) * actual_dpi).round() as i32;
+        let (cursor_x_phys, cursor_y_phys) = release_cursor
+            .map(|pt| (pt.x, pt.y))
+            .unwrap_or((foot_x_phys, foot_y_phys));
+
+        let Some(target) = platform::find_dock_target_physical(
+            foot_x_phys,
+            foot_y_phys,
+            cursor_x_phys,
+            cursor_y_phys,
+            DOCK_SNAP_ABOVE_DIP,
+            DOCK_SNAP_BELOW_DIP,
+        ) else {
+            return false;
+        };
+
+        let s = target.dpi_scale.max(0.5);
+        self.dpi_scale = s;
+        self.work_area = target.work_area;
+        let host_left = target.rect.left as f32 / s;
+        let host_right = target.rect.right as f32 / s;
+        let host_top = self.effective_dock_top_y(target.rect.top as f32 / s, target.work_area);
+        let foot_x_log = foot_x_phys as f32 / s;
+
+        let (min_x, max_x) = Self::dock_bounds_x(host_left, host_right, w);
+        self.x = (foot_x_log - w * 0.5).clamp(min_x, max_x);
+        self.y = host_top - h + shadow_pad_b + 1.0;
+        self.dock_offset_x = self.x - host_left;
+        self.docked_host = Some(target);
+        self.hidden_by_dock_occlusion = false;
+        self.dock_poll_counter = 0;
+
+        if let Some(handle) = self.native_handle {
+            platform::move_window_logical(handle, self.x, self.y, s, true);
+        }
+        true
+    }
+
+    fn poll_docked_host(&mut self) {
+        let Some(mut target) = self.docked_host else {
+            return;
+        };
+        self.dock_poll_counter = self.dock_poll_counter.wrapping_add(1);
+        let stride = if self.hidden_by_dock_occlusion { 1 } else { 2 };
+        if !self.dock_poll_counter.is_multiple_of(stride) {
+            return;
+        }
+
+        let w = (DUO_TYPING_BASE_W * self.scale).round();
+        let h = (DUO_TYPING_BASE_H * self.scale).round();
+        let shadow_pad_b = (14.0 * self.scale).round();
+        let sample_x_phys = ((self.x + w * 0.5) * self.dpi_scale.max(0.5)).round() as i32;
+
+        match platform::poll_docked_window(target, sample_x_phys) {
+            DockedWindowStatus::Visible {
+                rect,
+                work_area,
+                dpi_scale,
+            } => {
+                let s = dpi_scale.max(0.5);
+                target.rect = rect;
+                target.work_area = work_area;
+                target.dpi_scale = s;
+                self.docked_host = Some(target);
+                self.work_area = work_area;
+                self.dpi_scale = s;
+
+                let host_left = rect.left as f32 / s;
+                let host_right = rect.right as f32 / s;
+                let host_top = self.effective_dock_top_y(rect.top as f32 / s, work_area);
+                let (min_x, max_x) = Self::dock_bounds_x(host_left, host_right, w);
+
+                let prev_x = self.x;
+                let prev_y = self.y;
+                self.x = (host_left + self.dock_offset_x).clamp(min_x, max_x);
+                self.y = host_top - h + shadow_pad_b + 1.0;
+
+                let moved = (self.x - prev_x).abs() >= 0.25 || (self.y - prev_y).abs() >= 0.25;
+                let restored = self.hidden_by_dock_occlusion;
+                if restored {
+                    self.hidden_by_dock_occlusion = false;
+                }
+                if (moved || restored)
+                    && let Some(handle) = self.native_handle
+                {
+                    platform::move_window_logical(handle, self.x, self.y, s, restored);
+                    if restored {
+                        platform::set_window_visible(handle, true);
+                    }
+                }
+            }
+            DockedWindowStatus::Occluded => {
+                if !self.hidden_by_dock_occlusion {
+                    self.hidden_by_dock_occlusion = true;
+                    if let Some(handle) = self.native_handle {
+                        platform::set_window_visible(handle, false);
+                    }
+                }
+            }
+            DockedWindowStatus::Detached => {
+                self.clear_dock(true);
+            }
+        }
+    }
+
     pub fn set_scale(&mut self, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         let prev_w = DUO_TYPING_BASE_W * self.scale;
         let prev_center_x = self.x + prev_w * 0.5;
         self.scale = scale.clamp(0.75, 1.5);
         let new_w = (DUO_TYPING_BASE_W * self.scale).round();
         let new_h = (DUO_TYPING_BASE_H * self.scale).round();
-        let max_x = (self.work_area.right() - new_w).max(self.work_area.left);
-        self.x = (prev_center_x - new_w * 0.5).clamp(self.work_area.left, max_x);
-        self.y = self.work_area.bottom() - new_h + (8.0 * self.scale).round();
+
+        if let Some(target) = self.docked_host {
+            let s = target.dpi_scale.max(0.5);
+            let host_left = target.rect.left as f32 / s;
+            let host_right = target.rect.right as f32 / s;
+            let host_top = self.effective_dock_top_y(target.rect.top as f32 / s, target.work_area);
+            let shadow_pad_b = (14.0 * self.scale).round();
+            let (min_x, max_x) = Self::dock_bounds_x(host_left, host_right, new_w);
+            self.x = (prev_center_x - new_w * 0.5).clamp(min_x, max_x);
+            self.y = host_top - new_h + shadow_pad_b + 1.0;
+            self.dock_offset_x = self.x - host_left;
+        } else {
+            let max_x = (self.work_area.right() - new_w).max(self.work_area.left);
+            self.x = (prev_center_x - new_w * 0.5).clamp(self.work_area.left, max_x);
+            self.y = self.work_area.bottom() - new_h + (8.0 * self.scale).round();
+        }
 
         window.resize(size(px(new_w), px(new_h)));
         if let Some(handle) = self.native_handle {
-            let (area, dpi) = platform::work_area_for_window(handle);
-            self.work_area = area;
+            let dpi = if let Some(target) = self.docked_host {
+                target.dpi_scale.max(0.5)
+            } else {
+                let (area, d) = platform::work_area_for_window(handle);
+                self.work_area = area;
+                d
+            };
             self.dpi_scale = dpi;
             platform::move_and_resize_window_logical(
                 handle,
@@ -152,6 +355,7 @@ impl DuoTypingOverlayView {
     }
 
     pub fn reset_to_floor(&mut self, work_area: WorkArea, cx: &mut Context<Self>) {
+        self.clear_dock(false);
         self.work_area = work_area;
         let w = (DUO_TYPING_BASE_W * self.scale).round();
         let h = (DUO_TYPING_BASE_H * self.scale).round();
@@ -161,6 +365,7 @@ impl DuoTypingOverlayView {
             let (_, dpi) = platform::work_area_for_window(handle);
             self.dpi_scale = dpi;
             platform::move_window_logical(handle, self.x, self.y, dpi, true);
+            platform::set_window_visible(handle, true);
         }
         cx.notify();
     }
@@ -184,6 +389,7 @@ impl DuoTypingOverlayView {
                 start_cursor: cursor,
                 start_x: self.x,
                 start_y: self.y,
+                start_dpi: self.dpi_scale.max(0.5),
             };
         } else {
             cx.defer(state::record_pat);
@@ -199,10 +405,27 @@ impl DuoTypingOverlayView {
         if self.click_through {
             return;
         }
-        cx.defer(state::open_or_focus_companion);
+        cx.defer(state::open_quick_menu_at_cursor);
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.click_through || !event.modifiers.control {
+            return;
+        }
+        let dy: f32 = event.delta.pixel_delta(px(20.0)).y.into();
+        if dy.abs() < 0.5 {
+            return;
+        }
+        let step = if dy > 0.0 { 1 } else { -1 };
+        cx.defer(move |cx| state::step_pet_scale(step, cx));
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_tick)
@@ -224,20 +447,24 @@ impl DuoTypingOverlayView {
                 start_cursor,
                 start_x,
                 start_y,
+                start_dpi,
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
-                    self.bubble = Some("一起贴贴码字♡".to_string());
+                    self.bubble = Some("一起贴贴码字~".to_string());
                     self.bubble_remaining = 1.8;
                     cx.defer(state::record_pat);
                 } else if let Some(cur) = platform::cursor_pos_physical() {
-                    let dx = (cur.x - start_cursor.x) as f32 / self.dpi_scale.max(0.5);
-                    let dy = (cur.y - start_cursor.y) as f32 / self.dpi_scale.max(0.5);
+                    let dx = (cur.x - start_cursor.x) as f32 / start_dpi;
+                    let dy = (cur.y - start_cursor.y) as f32 / start_dpi;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_LOGICAL {
+                        self.clear_dock(false);
+                        self.dpi_scale = start_dpi;
                         self.pointer = PointerState::Dragging {
                             start_cursor,
                             start_x,
                             start_y,
+                            start_dpi,
                         };
                         self.x = start_x + dx;
                         self.y = start_y + dy;
@@ -246,7 +473,7 @@ impl DuoTypingOverlayView {
                                 handle,
                                 self.x,
                                 self.y,
-                                self.dpi_scale,
+                                start_dpi,
                                 false,
                             );
                         }
@@ -257,12 +484,34 @@ impl DuoTypingOverlayView {
                 start_cursor,
                 start_x,
                 start_y,
+                start_dpi,
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
+                    let release_cursor = platform::cursor_pos_physical();
+                    if let Some(cur) = release_cursor {
+                        let dx = (cur.x - start_cursor.x) as f32 / start_dpi;
+                        let dy = (cur.y - start_cursor.y) as f32 / start_dpi;
+                        self.x = start_x + dx;
+                        self.y = start_y + dy;
+                    }
+                    self.dpi_scale = start_dpi;
+                    if !self.try_dock_after_drag(start_dpi, release_cursor)
+                        && let Some(handle) = self.native_handle
+                    {
+                        let (area, dpi) = platform::work_area_for_window(handle);
+                        if (dpi - start_dpi).abs() > 0.01 {
+                            let ratio = start_dpi / dpi.max(0.5);
+                            self.x *= ratio;
+                            self.y *= ratio;
+                        }
+                        self.work_area = area;
+                        self.dpi_scale = dpi;
+                    }
                 } else if let Some(cur) = platform::cursor_pos_physical() {
-                    let dx = (cur.x - start_cursor.x) as f32 / self.dpi_scale.max(0.5);
-                    let dy = (cur.y - start_cursor.y) as f32 / self.dpi_scale.max(0.5);
+                    let dx = (cur.x - start_cursor.x) as f32 / start_dpi;
+                    let dy = (cur.y - start_cursor.y) as f32 / start_dpi;
+                    self.dpi_scale = start_dpi;
                     self.x = start_x + dx;
                     self.y = start_y + dy;
                     if let Some(handle) = self.native_handle {
@@ -270,7 +519,7 @@ impl DuoTypingOverlayView {
                             handle,
                             self.x,
                             self.y,
-                            self.dpi_scale,
+                            start_dpi,
                             false,
                         );
                     }
@@ -278,7 +527,16 @@ impl DuoTypingOverlayView {
             }
         }
 
+        if matches!(self.pointer, PointerState::Idle) && self.docked_host.is_some() {
+            self.poll_docked_host();
+        }
+
+        if self.hidden_by_dock_occlusion {
+            return true;
+        }
+
         cx.notify();
+        false
     }
 }
 
@@ -303,13 +561,25 @@ impl Render for DuoTypingOverlayView {
         let bear_size = (138.0 * self.scale).round();
         let pair_half_span = 61.0 * self.scale;
         let win_cx = win_w * 0.5;
-        let yier_left = (win_cx - pair_half_span - bear_size * 0.5).round();
-        let bubu_left = (win_cx + pair_half_span - bear_size * 0.5).round();
+        let desk_recoil = snap.desk_recoil * 1.2 * self.scale;
+        let kb_bottom = (shadow_pad_b - desk_recoil).max(2.0);
+
+        let yier_squash = snap.duo_yier_pulse.max(0.0);
+        let bubu_squash = snap.duo_bubu_pulse.max(0.0);
+        let yier_w = bear_size * (1.0 + 0.018 * yier_squash);
+        let yier_h = bear_size * (1.0 - 0.022 * yier_squash);
+        let bubu_w = bear_size * (1.0 + 0.018 * bubu_squash);
+        let bubu_h = bear_size * (1.0 - 0.022 * bubu_squash);
+
+        let yier_left =
+            win_cx - pair_half_span - yier_w * 0.5 + snap.duo_yier_lean_x * 2.2 * self.scale;
+        let bubu_left =
+            win_cx + pair_half_span - bubu_w * 0.5 + snap.duo_bubu_lean_x * 2.2 * self.scale;
 
         // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到键盘上沿内 2px
-        let torso_from_bottom = bear_size * (20.0 / 256.0);
-        let base_bear_bottom =
-            shadow_pad_b + kb_m.total_height - 2.0 * self.scale - torso_from_bottom;
+        let yier_torso_from_bottom = yier_h * (20.0 / 256.0);
+        let bubu_torso_from_bottom = bubu_h * (20.0 / 256.0);
+        let kb_top_y = kb_bottom + kb_m.total_height - 2.0 * self.scale;
 
         // 按键时向下轻拍（正脉冲降低 bottom），同侧回弹微抬，待机双熊错峰轻柔呼吸（无鬼畜抖动）
         let (yier_breath, bubu_breath) = match snap.tier {
@@ -324,9 +594,11 @@ impl Render for DuoTypingOverlayView {
             _ => (0.0, 0.0),
         };
         let yier_bottom =
-            (base_bear_bottom - snap.duo_yier_pulse * 1.9 * self.scale + yier_breath).max(0.0);
+            (kb_top_y - yier_torso_from_bottom - snap.duo_yier_pulse * 1.9 * self.scale + yier_breath)
+                .max(0.0);
         let bubu_bottom =
-            (base_bear_bottom - snap.duo_bubu_pulse * 1.9 * self.scale + bubu_breath).max(0.0);
+            (kb_top_y - bubu_torso_from_bottom - snap.duo_bubu_pulse * 1.9 * self.scale + bubu_breath)
+                .max(0.0);
 
         let opacity = if self.click_through { 0.74 } else { 1.0 };
 
@@ -337,13 +609,14 @@ impl Render for DuoTypingOverlayView {
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             // 下层：现代奶白 3D 宽版 60% 机械键盘（左半区草莓粉光 + 右半区蜂蜜杏光 + 涟漪星尘）
             .child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(shadow_pad_b))
+                    .bottom(px(kb_bottom))
                     .opacity(opacity)
                     .flex()
                     .justify_center()
@@ -354,23 +627,25 @@ impl Render for DuoTypingOverlayView {
                         KeyboardTheme::DuoShared,
                     )),
             )
-            // 上层左侧：一二（独立控制左半区与空格内侧爪，拍下时小爪自然跨过键盘上沿）
+            // 上层左侧：一二（独立控制左半区与空格内侧爪，击键朝按键微倾 + 弹性微压）
             .child(
                 div()
                     .absolute()
                     .left(px(yier_left))
                     .bottom(px(yier_bottom))
-                    .size(px(bear_size))
+                    .w(px(yier_w))
+                    .h(px(yier_h))
                     .opacity(opacity)
                     .child(img(yier_image).size_full().object_fit(ObjectFit::Contain)),
             )
-            // 上层右侧：布布（独立控制右半区与空格内侧爪）
+            // 上层右侧：布布（独立控制右半区与空格内侧爪，击键朝按键微倾 + 弹性微压）
             .child(
                 div()
                     .absolute()
                     .left(px(bubu_left))
                     .bottom(px(bubu_bottom))
-                    .size(px(bear_size))
+                    .w(px(bubu_w))
+                    .h(px(bubu_h))
                     .opacity(opacity)
                     .child(img(bubu_image).size_full().object_fit(ObjectFit::Contain)),
             )
@@ -398,23 +673,6 @@ impl Render for DuoTypingOverlayView {
                                 .text_color(rgb(0x5C4338))
                                 .child(text),
                         ),
-                )
-            })
-            .when(self.click_through, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom(px(6.0))
-                        .right(px(6.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(rgba(0x3C2922CC))
-                        .font_family("Microsoft YaHei UI")
-                        .text_size(px(10.5))
-                        .line_height(px(13.0))
-                        .text_color(rgb(0xFFFAF3))
-                        .child("穿透"),
                 )
             })
     }

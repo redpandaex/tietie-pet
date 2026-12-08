@@ -394,6 +394,11 @@ impl KeyId {
             0x37 | 0x67 => Some(Self::Digit7),
             0x38 | 0x68 => Some(Self::Digit8),
             0x39 | 0x69 => Some(Self::Digit9),
+            // 小键盘运算符完整映射
+            0x6A | 0x6B => Some(Self::Equal),
+            0x6D => Some(Self::Minus),
+            0x6E => Some(Self::Period),
+            0x6F => Some(Self::Slash),
             0x41 => Some(Self::A),
             0x42 => Some(Self::B),
             0x43 => Some(Self::C),
@@ -439,11 +444,26 @@ impl KeyId {
             0xDC => Some(Self::Backslash),
             0xDD => Some(Self::RBracket),
             0xDE => Some(Self::Quote),
-            // 方向键与删除/翻页键映射到右区对应修饰键，保证游戏/导航按键同样同步拍打
+            // 方向键分布在右下角键簇（左=RAlt, 上=Slash, 下=Fn, 右=RCtrl），导航/游戏时视觉更自然
             0x2E => Some(Self::Backspace),
-            0x21..=0x28 => Some(Self::RCtrl),
+            0x25 => Some(Self::RAlt),
+            0x26 => Some(Self::Slash),
+            0x27 => Some(Self::RCtrl),
+            0x28 => Some(Self::Fn),
+            0x21..=0x24 => Some(Self::RCtrl),
             0x70..=0x7B => Some(Self::Fn),
             _ => None,
+        }
+    }
+
+    /// 返回该键在 60% 键盘上的归一化水平中心 `[-1.0, 1.0]`（左=-1, 中=0, 右=+1），
+    /// 供小熊击键时朝对应按键方向产生细腻自然的微倾身体跟随。
+    pub fn normalized_x(self) -> f32 {
+        if let Some((_, _, start_u, width_u)) = key_layout_pos(self) {
+            let center_u = start_u + width_u * 0.5;
+            ((center_u / 15.0) * 2.0 - 1.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
         }
     }
 }
@@ -463,8 +483,12 @@ pub struct KeyRipple {
 pub struct TypingSnapshot {
     pub tier: TypingTier,
     pub kps: f32,
-    /// 当前连续输入会话累计时长（秒），停顿超过 4.5s 自动归零
+    /// 当前连续输入会话累计时长（秒），停顿超过 10s 自动归零
     pub continuous_secs: f32,
+    /// 当前朝向流汗阈值的平滑预热进度（0.0..=1.0），供键盘顶部灯丝丝滑渐长变色
+    pub sweat_progress: f32,
+    /// 系统 CapsLock 大小写锁定实时状态，供 Caps 键帽指示灯显示
+    pub caps_lock_on: bool,
     pub active_keys: HashSet<KeyId>,
     pub held_keys: HashSet<KeyId>,
     /// 每个键帽的柔和背光余晖强度（0.0..=1.0），按住为 1.0、松手后 320ms 平滑消退
@@ -474,14 +498,20 @@ pub struct TypingSnapshot {
     pub solo_clip: &'static str,
     pub solo_frame: usize,
     pub solo_pulse: f32,
-    /// 双熊共用模式下：左侧一二（管左半区 + 空格左拍）独立动画帧与按压脉冲
+    /// 单熊击键方向微倾（`-1.0..=1.0`，左负右正，松手平滑回中）
+    pub solo_lean_x: f32,
+    /// 双熊共用模式下：左侧一二（管左半区 + 空格左拍）独立动画帧、按压脉冲与方向微倾
     pub duo_yier_clip: &'static str,
     pub duo_yier_frame: usize,
     pub duo_yier_pulse: f32,
-    /// 双熊共用模式下：右侧布布（管右半区 + 空格右拍）独立动画帧与按压脉冲
+    pub duo_yier_lean_x: f32,
+    /// 双熊共用模式下：右侧布布（管右半区 + 空格右拍）独立动画帧、按压脉冲与方向微倾
     pub duo_bubu_clip: &'static str,
     pub duo_bubu_frame: usize,
     pub duo_bubu_pulse: f32,
+    pub duo_bubu_lean_x: f32,
+    /// 敲击 Space / Enter 时的键盘微幅 Q 弹下沉反馈（0.0..=1.0）
+    pub desk_recoil: f32,
     pub paw_down: bool,
     pub press_pulse: f32,
     pub total_presses: u64,
@@ -493,6 +523,8 @@ impl Default for TypingSnapshot {
             tier: TypingTier::Idle,
             kps: 0.0,
             continuous_secs: 0.0,
+            sweat_progress: 0.0,
+            caps_lock_on: false,
             active_keys: HashSet::new(),
             held_keys: HashSet::new(),
             key_glow: HashMap::new(),
@@ -500,12 +532,16 @@ impl Default for TypingSnapshot {
             solo_clip: "type_normal",
             solo_frame: 0,
             solo_pulse: 0.0,
+            solo_lean_x: 0.0,
             duo_yier_clip: "type_normal",
             duo_yier_frame: 0,
             duo_yier_pulse: 0.0,
+            duo_yier_lean_x: 0.0,
             duo_bubu_clip: "type_normal",
             duo_bubu_frame: 0,
             duo_bubu_pulse: 0.0,
+            duo_bubu_lean_x: 0.0,
+            desk_recoil: 0.0,
             paw_down: false,
             press_pulse: 0.0,
             total_presses: 0,
@@ -513,12 +549,13 @@ impl Default for TypingSnapshot {
     }
 }
 
-/// 单只熊独立的手掌拍击与同侧连按回弹状态机。
+/// 单只熊独立的手掌拍击、同侧连按回弹与击键方向微倾状态机。
 #[derive(Debug, Default)]
 struct BearPawTracker {
     pose: PawPose,
     last_press_at: Option<Instant>,
     rebound_until: Option<Instant>,
+    lean_target: f32,
 }
 
 impl BearPawTracker {
@@ -527,14 +564,16 @@ impl BearPawTracker {
     /// 若上一次同姿势拍击仍在下压期或刚抬起不足 2 帧（≤125ms），则补一个 32ms 瞬抬回弹避免视觉粘连
     const STILL_DOWN_REBOUND_WINDOW: Duration = Duration::from_millis(125);
     const PULSE_DURATION_SECS: f32 = 0.115;
+    const LEAN_DECAY_SECS: f32 = 0.24;
 
     fn reset(&mut self) {
         self.pose = PawPose::Up;
         self.last_press_at = None;
         self.rebound_until = None;
+        self.lean_target = 0.0;
     }
 
-    fn on_press(&mut self, target_pose: PawPose, was_region_held: bool, now: Instant) {
+    fn on_press(&mut self, target_pose: PawPose, lean_x: f32, was_region_held: bool, now: Instant) {
         let still_visibly_down = was_region_held
             || self.last_press_at.is_some_and(|t| {
                 now.saturating_duration_since(t) <= Self::STILL_DOWN_REBOUND_WINDOW
@@ -542,6 +581,7 @@ impl BearPawTracker {
         let needs_rebound = self.pose == target_pose && still_visibly_down;
         self.pose = target_pose;
         self.last_press_at = Some(now);
+        self.lean_target = lean_x.clamp(-1.0, 1.0);
         self.rebound_until = if needs_rebound {
             Some(now + Self::REBOUND_UP)
         } else {
@@ -549,29 +589,38 @@ impl BearPawTracker {
         };
     }
 
-    /// 计算此刻这只熊的实时爪势与微压脉冲（`>0` 向下轻拍，`<0` 同侧连按瞬抬回弹）。
-    fn evaluate(&self, region_held: bool, now: Instant) -> (PawPose, f32) {
+    /// 计算此刻这只熊的实时爪势、微压脉冲与击键方向微倾（`>0` 向下轻拍，`<0` 同侧连按瞬抬回弹）。
+    fn evaluate(&self, region_held: bool, now: Instant) -> (PawPose, f32, f32) {
+        let lean = self
+            .last_press_at
+            .map(|t| {
+                let elapsed = now.saturating_duration_since(t).as_secs_f32();
+                let decay = (1.0 - elapsed / Self::LEAN_DECAY_SECS).clamp(0.0, 1.0);
+                self.lean_target * decay * decay
+            })
+            .unwrap_or(0.0);
+
         if let Some(rebound_end) = self.rebound_until
             && now < rebound_end
         {
-            return (PawPose::Up, -0.35);
+            return (PawPose::Up, -0.35, lean);
         }
 
         let Some(pressed_at) = self.last_press_at else {
-            return (PawPose::Up, 0.0);
+            return (PawPose::Up, 0.0, 0.0);
         };
 
         let elapsed = now.saturating_duration_since(pressed_at);
         let active_down = region_held || elapsed <= Self::PAW_HOLD_MIN;
         if !active_down {
-            return (PawPose::Up, 0.0);
+            return (PawPose::Up, 0.0, lean);
         }
 
         // 若有同侧回弹，脉冲峰值在回弹落地瞬间重新拉满
         let slap_start = self.rebound_until.unwrap_or(pressed_at);
         let slap_secs = now.saturating_duration_since(slap_start).as_secs_f32();
         let pulse = (1.0 - slap_secs / Self::PULSE_DURATION_SECS).clamp(0.0, 1.0);
-        (self.pose, pulse)
+        (self.pose, pulse, lean)
     }
 }
 
@@ -588,12 +637,17 @@ pub struct TypingTracker {
     held_keys: HashSet<KeyId>,
     /// 记录每个键最近一次被触发（按下或松开）的时刻，用于计算 320ms 平滑背光余晖
     glow_released_at: HashMap<KeyId, Instant>,
+    /// 记录按住键上次触发节拍（用于长按 Backspace / 方向键连发时按节奏轻点而非僵直）
+    repeat_tap_at: HashMap<KeyId, Instant>,
     press_history: VecDeque<Instant>,
     ripples: VecDeque<RippleEvent>,
     streak_started_at: Option<Instant>,
     last_press_at: Option<Instant>,
+    last_recoil_at: Option<Instant>,
     tier: TypingTier,
     reached_sweat: bool,
+    /// 连续输入达到该秒数后触发微汗（0 表示关闭流汗；默认 30 秒）。
+    sweat_threshold_secs: u32,
     solo_paw: BearPawTracker,
     duo_yier_paw: BearPawTracker,
     duo_bubu_paw: BearPawTracker,
@@ -607,32 +661,35 @@ impl Default for TypingTracker {
 }
 
 impl TypingTracker {
+    pub const DEFAULT_SWEAT_THRESHOLD_SECS: u32 = 30;
     const WINDOW_SECS: f32 = 3.0;
     const GLOW_DECAY: Duration = Duration::from_millis(320);
     const RIPPLE_DURATION: Duration = Duration::from_millis(360);
     const MAX_RIPPLES: usize = 8;
-    /// 相邻两次击键间隔 ≤ 4.5s 视为同一次连续输入（思考/换行不会重置计时）
-    const STREAK_BREAK_GAP: Duration = Duration::from_millis(4500);
-    /// 连续输入满 35s 进入轻度专注（小斜眉、无汗珠）
-    const FOCUS_THRESHOLD: Duration = Duration::from_secs(35);
-    /// 连续输入满 60s 触发温和微汗（1 滴小汗珠）
-    const SWEAT_THRESHOLD: Duration = Duration::from_secs(60);
+    /// 相邻两次击键间隔 ≤ 10s 视为同一次连续输入（思考/看文档/换行不会轻易重置计时）
+    const STREAK_BREAK_GAP: Duration = Duration::from_secs(10);
     /// 停手超过 1.15s 回到自然待机
     const ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_millis(1150);
-    /// 60s+ 后停手 0.65s~4.2s 播放温柔弯眼缓气休息帧
+    /// 达到微汗后停手 0.65s~4.2s 播放温柔弯眼缓气休息帧
     const COOLDOWN_START: Duration = Duration::from_millis(650);
     const COOLDOWN_END: Duration = Duration::from_millis(4200);
+    /// 长按同一键（如 Backspace/方向键）收到系统连发时，每 115ms 触发一次轻巧节奏拍打
+    const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(115);
+    const DESK_RECOIL_SECS: f32 = 0.11;
 
     pub fn new() -> Self {
         Self {
             held_keys: HashSet::new(),
             glow_released_at: HashMap::new(),
+            repeat_tap_at: HashMap::new(),
             press_history: VecDeque::with_capacity(64),
             ripples: VecDeque::with_capacity(Self::MAX_RIPPLES + 2),
             streak_started_at: None,
             last_press_at: None,
+            last_recoil_at: None,
             tier: TypingTier::Idle,
             reached_sweat: false,
+            sweat_threshold_secs: Self::DEFAULT_SWEAT_THRESHOLD_SECS,
             solo_paw: BearPawTracker::default(),
             duo_yier_paw: BearPawTracker::default(),
             duo_bubu_paw: BearPawTracker::default(),
@@ -640,13 +697,38 @@ impl TypingTracker {
         }
     }
 
+    pub fn set_sweat_threshold_secs(&mut self, secs: u32) {
+        self.sweat_threshold_secs = secs;
+        if secs == 0 {
+            self.reached_sweat = false;
+        }
+    }
+
+    fn focus_threshold(&self) -> Duration {
+        if self.sweat_threshold_secs == 0 {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs((self.sweat_threshold_secs / 2).max(5) as u64)
+        }
+    }
+
+    fn sweat_threshold(&self) -> Option<Duration> {
+        if self.sweat_threshold_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.sweat_threshold_secs as u64))
+        }
+    }
+
     pub fn reset(&mut self) {
         self.held_keys.clear();
         self.glow_released_at.clear();
+        self.repeat_tap_at.clear();
         self.press_history.clear();
         self.ripples.clear();
         self.streak_started_at = None;
         self.last_press_at = None;
+        self.last_recoil_at = None;
         self.tier = TypingTier::Idle;
         self.reached_sweat = false;
         self.solo_paw.reset();
@@ -667,11 +749,16 @@ impl TypingTracker {
                 .iter()
                 .any(|k| k.is_right_side() || *k == KeyId::Space);
 
-            // 过滤按住不放产生的系统重复连发，确保每一击都对应真实物理按键动作
+            // 首次按下立即触发；若为按住不放的系统连发（如长按 Backspace/方向键），每 115ms 节流拍击一次，避免小爪僵直不动
             let is_new_press = self.held_keys.insert(key);
+            let is_repeat_beat = !is_new_press
+                && self.repeat_tap_at.get(&key).is_none_or(|&prev| {
+                    now.saturating_duration_since(prev) >= Self::HOLD_REPEAT_INTERVAL
+                });
             self.glow_released_at.insert(key, now);
 
-            if is_new_press {
+            if is_new_press || is_repeat_beat {
+                self.repeat_tap_at.insert(key, now);
                 // 更新连续输入会话计时
                 let streak_broken = self
                     .last_press_at
@@ -684,6 +771,9 @@ impl TypingTracker {
                 self.press_history.push_back(now);
                 self.last_press_at = Some(now);
                 self.total_presses = self.total_presses.saturating_add(1);
+                if matches!(key, KeyId::Space | KeyId::Enter) {
+                    self.last_recoil_at = Some(now);
+                }
 
                 self.ripples.push_back(RippleEvent {
                     key,
@@ -697,6 +787,7 @@ impl TypingTracker {
                 self.dispatch_paw_press(key, solo_was_held, yier_was_held, bubu_was_held, now);
             }
         } else if self.held_keys.remove(&key) {
+            self.repeat_tap_at.remove(&key);
             self.glow_released_at.insert(key, now);
         }
         self.update_state(now);
@@ -710,6 +801,7 @@ impl TypingTracker {
         bubu_was_held: bool,
         now: Instant,
     ) {
+        let key_x = key.normalized_x();
         // 1. 单熊模式：左半区拍画面左爪、右半区拍画面右爪、空格或双手齐按拍双爪
         let has_left = self.held_keys.iter().any(|k| k.is_left_side());
         let has_right = self.held_keys.iter().any(|k| k.is_right_side());
@@ -720,7 +812,7 @@ impl TypingTracker {
         } else {
             PawPose::RightDown
         };
-        self.solo_paw.on_press(solo_pose, solo_was_held, now);
+        self.solo_paw.on_press(solo_pose, key_x, solo_was_held, now);
 
         // 2. 双熊共用模式：一二管左半区（LeftOuter=左爪, LeftInner/Space=右爪）
         //    布布管右半区（RightInner/Space=左爪, RightOuter=右爪），两只熊完全独立、双手齐敲同步响应！
@@ -748,7 +840,7 @@ impl TypingTracker {
                 } else {
                     PawPose::LeftDown
                 };
-                self.duo_yier_paw.on_press(pose, yier_was_held, now);
+                self.duo_yier_paw.on_press(pose, -0.75, yier_was_held, now);
             }
             KeyZone::LeftInner => {
                 let pose = if has_left_outer {
@@ -756,7 +848,7 @@ impl TypingTracker {
                 } else {
                     PawPose::RightDown
                 };
-                self.duo_yier_paw.on_press(pose, yier_was_held, now);
+                self.duo_yier_paw.on_press(pose, 0.55, yier_was_held, now);
             }
             KeyZone::RightInner => {
                 let pose = if has_right_outer {
@@ -764,7 +856,7 @@ impl TypingTracker {
                 } else {
                     PawPose::LeftDown
                 };
-                self.duo_bubu_paw.on_press(pose, bubu_was_held, now);
+                self.duo_bubu_paw.on_press(pose, -0.55, bubu_was_held, now);
             }
             KeyZone::RightOuter => {
                 let pose = if has_right_inner {
@@ -772,7 +864,7 @@ impl TypingTracker {
                 } else {
                     PawPose::RightDown
                 };
-                self.duo_bubu_paw.on_press(pose, bubu_was_held, now);
+                self.duo_bubu_paw.on_press(pose, 0.75, bubu_was_held, now);
             }
             KeyZone::Both => {
                 // 空格键：一二伸内侧右爪 + 布布伸内侧左爪，两只小熊一起拍向键盘中央空格！
@@ -786,8 +878,8 @@ impl TypingTracker {
                 } else {
                     PawPose::LeftDown
                 };
-                self.duo_yier_paw.on_press(yier_pose, yier_was_held, now);
-                self.duo_bubu_paw.on_press(bubu_pose, bubu_was_held, now);
+                self.duo_yier_paw.on_press(yier_pose, 0.45, yier_was_held, now);
+                self.duo_bubu_paw.on_press(bubu_pose, -0.45, bubu_was_held, now);
             }
         }
     }
@@ -822,7 +914,7 @@ impl TypingTracker {
 
         let since_last = now.saturating_duration_since(last_press);
 
-        // 超过 4.5s 未再打字：正式结束本次连续输入会话
+        // 超过 10s 未再打字：正式结束本次连续输入会话
         if since_last > Self::STREAK_BREAK_GAP {
             self.streak_started_at = None;
             self.reached_sweat = false;
@@ -835,11 +927,15 @@ impl TypingTracker {
             .map(|start| last_press.saturating_duration_since(start))
             .unwrap_or_default();
 
-        if streak >= Self::SWEAT_THRESHOLD {
-            self.reached_sweat = true;
+        if let Some(sweat_at) = self.sweat_threshold() {
+            if streak >= sweat_at {
+                self.reached_sweat = true;
+            }
+        } else {
+            self.reached_sweat = false;
         }
 
-        // 连续输入 ≥60s 后停手 0.65s..4.2s -> 温柔弯眼笑缓口气
+        // 达到微汗后停手 0.65s..4.2s -> 温柔弯眼笑缓口气
         if self.reached_sweat && since_last >= Self::COOLDOWN_START && self.held_keys.is_empty() {
             if since_last <= Self::COOLDOWN_END {
                 self.tier = TypingTier::Cooldown;
@@ -849,7 +945,7 @@ impl TypingTracker {
             return;
         }
 
-        // 普通停手 > 1.15s 且无按住键 -> 柔和回归待机（但 4.5s 内继续打字仍无缝续上连续时长）
+        // 普通停手 > 1.15s 且无按住键 -> 柔和回归待机（但 10s 内继续打字仍无缝续上连续时长）
         if since_last > Self::ACTIVE_IDLE_TIMEOUT && self.held_keys.is_empty() {
             self.tier = TypingTier::Idle;
             return;
@@ -857,7 +953,7 @@ impl TypingTracker {
 
         self.tier = if self.reached_sweat {
             TypingTier::Sweat
-        } else if streak >= Self::FOCUS_THRESHOLD {
+        } else if streak >= self.focus_threshold() {
             TypingTier::Fast
         } else {
             TypingTier::Normal
@@ -887,9 +983,25 @@ impl TypingTracker {
             .iter()
             .any(|k| k.is_right_side() || *k == KeyId::Space);
 
-        let (solo_pose, solo_pulse) = self.solo_paw.evaluate(any_held, now);
-        let (yier_pose, yier_pulse) = self.duo_yier_paw.evaluate(left_or_space_held, now);
-        let (bubu_pose, bubu_pulse) = self.duo_bubu_paw.evaluate(right_or_space_held, now);
+        let (solo_pose, solo_pulse, solo_lean_x) = self.solo_paw.evaluate(any_held, now);
+        let (yier_pose, yier_pulse, yier_lean_x) =
+            self.duo_yier_paw.evaluate(left_or_space_held, now);
+        let (bubu_pose, bubu_pulse, bubu_lean_x) =
+            self.duo_bubu_paw.evaluate(right_or_space_held, now);
+
+        let sweat_progress = if let Some(sweat_at) = self.sweat_threshold() {
+            (continuous_secs / sweat_at.as_secs_f32().max(1.0)).clamp(0.0, 1.0)
+        } else {
+            (continuous_secs / self.focus_threshold().as_secs_f32().max(1.0)).clamp(0.0, 0.7)
+        };
+        let desk_recoil = self
+            .last_recoil_at
+            .map(|t| {
+                let elapsed = now.saturating_duration_since(t).as_secs_f32();
+                let r = (1.0 - elapsed / Self::DESK_RECOIL_SECS).clamp(0.0, 1.0);
+                r * r
+            })
+            .unwrap_or(0.0);
 
         let (solo_clip, solo_frame) = Self::frame_for_tier(self.tier, solo_pose);
         let (duo_yier_clip, duo_yier_frame) = Self::frame_for_tier(self.tier, yier_pose);
@@ -941,6 +1053,8 @@ impl TypingTracker {
             tier: self.tier,
             kps,
             continuous_secs,
+            sweat_progress,
+            caps_lock_on: false,
             active_keys,
             held_keys: self.held_keys.clone(),
             key_glow,
@@ -948,12 +1062,16 @@ impl TypingTracker {
             solo_clip,
             solo_frame,
             solo_pulse,
+            solo_lean_x,
             duo_yier_clip,
             duo_yier_frame,
             duo_yier_pulse: yier_pulse,
+            duo_yier_lean_x: yier_lean_x,
             duo_bubu_clip,
             duo_bubu_frame,
             duo_bubu_pulse: bubu_pulse,
+            duo_bubu_lean_x: bubu_lean_x,
+            desk_recoil,
             paw_down: solo_pose.is_down(),
             press_pulse: solo_pulse,
             total_presses: self.total_presses,
@@ -990,11 +1108,12 @@ mod tests {
     }
 
     #[test]
-    fn sweat_triggers_only_after_60s_continuous_typing_and_cools_down() {
+    fn sweat_follows_configurable_threshold_with_lenient_pause_and_cooldown() {
         let mut tracker = TypingTracker::new();
+        // 默认 30 秒流汗（15 秒专注），允许最长 10 秒思考停顿不断连
         let start = Instant::now();
 
-        // 1 秒内猛敲 10 次 -> 仍保持克制 Normal，不会刚打字就爆汗或皱眉！
+        // 1 秒内猛敲 10 次 -> 仍保持克制 Normal，不会刚打字就爆汗
         let burst_keys = [
             KeyId::A,
             KeyId::L,
@@ -1016,32 +1135,30 @@ mod tests {
         assert_eq!(early.tier, TypingTier::Normal);
         assert_eq!(early.solo_clip, "type_normal");
 
-        // 持续稳定输入到 40s（每 1s 敲一次，未超过 4.5s 断连窗口）-> 进入轻度专注 Fast（无汗珠）
-        for sec in 2..=40 {
+        // 思考停顿 7 秒（≤ 10s 宽松窗口）后继续打到第 18 秒 -> 不断连并进入轻度专注 Fast
+        for &sec in &[8u64, 14, 18] {
             let t = start + Duration::from_secs(sec);
-            let k = if sec % 2 == 0 { KeyId::A } else { KeyId::L };
-            tracker.record_key_event(k, true, t);
-            tracker.record_key_event(k, false, t + Duration::from_millis(40));
+            tracker.record_key_event(KeyId::A, true, t);
+            tracker.record_key_event(KeyId::A, false, t + Duration::from_millis(40));
         }
-        let focus_snap = tracker.snapshot(start + Duration::from_secs(40) + Duration::from_millis(20));
+        let focus_snap = tracker.snapshot(start + Duration::from_secs(18) + Duration::from_millis(20));
         assert_eq!(focus_snap.tier, TypingTier::Fast);
         assert_eq!(focus_snap.solo_clip, "type_fast");
 
-        // 继续输入到 62s -> 触发温和微汗 Sweat！
-        for sec in 41..=62 {
+        // 继续输入到 31s -> 触发温和微汗 Sweat
+        for &sec in &[24u64, 31] {
             let t = start + Duration::from_secs(sec);
-            let k = if sec % 2 == 0 { KeyId::S } else { KeyId::K };
-            tracker.record_key_event(k, true, t);
-            tracker.record_key_event(k, false, t + Duration::from_millis(40));
+            tracker.record_key_event(KeyId::K, true, t);
+            tracker.record_key_event(KeyId::K, false, t + Duration::from_millis(40));
         }
-        let sweat_snap = tracker.snapshot(start + Duration::from_secs(62) + Duration::from_millis(20));
+        let sweat_snap = tracker.snapshot(start + Duration::from_secs(31) + Duration::from_millis(20));
         assert_eq!(sweat_snap.tier, TypingTier::Sweat);
         assert_eq!(sweat_snap.solo_clip, "type_sweat");
-        assert!(sweat_snap.continuous_secs >= 60.0);
+        assert!(sweat_snap.continuous_secs >= 30.0);
 
         // 停手 1.2s -> 进入温柔弯眼缓气 Cooldown（type_sweat frame 4）
         let cool_snap =
-            tracker.snapshot(start + Duration::from_secs(63) + Duration::from_millis(200));
+            tracker.snapshot(start + Duration::from_secs(32) + Duration::from_millis(200));
         assert_eq!(cool_snap.tier, TypingTier::Cooldown);
         assert_eq!((cool_snap.solo_clip, cool_snap.solo_frame), ("type_sweat", 4));
         assert_eq!(
@@ -1053,8 +1170,16 @@ mod tests {
             ("type_sweat", 4)
         );
 
-        // 停手 5 秒后会话结束回到 Idle
-        let idle_snap = tracker.snapshot(start + Duration::from_secs(67));
+        // 关闭流汗（0 秒）后立即回到非流汗状态
+        tracker.set_sweat_threshold_secs(0);
+        let t_off = start + Duration::from_secs(33);
+        tracker.record_key_event(KeyId::D, true, t_off);
+        tracker.record_key_event(KeyId::D, false, t_off + Duration::from_millis(30));
+        let off_snap = tracker.snapshot(t_off + Duration::from_millis(40));
+        assert_eq!(off_snap.tier, TypingTier::Fast);
+
+        // 停手超过 10 秒后会话结束回到 Idle
+        let idle_snap = tracker.snapshot(t_off + Duration::from_secs(11));
         assert_eq!(idle_snap.tier, TypingTier::Idle);
         assert_eq!(idle_snap.continuous_secs, 0.0);
     }

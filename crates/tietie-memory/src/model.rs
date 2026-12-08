@@ -19,6 +19,9 @@ pub struct PetPreferences {
     /// 键盘同步打字模式（关闭 / 单熊独立键盘 / 双熊共用键盘）。
     #[serde(default)]
     pub typing_mode: TypingMode,
+    /// 连续打字触发微汗的时长（秒；0 表示关闭流汗，默认 30）。
+    #[serde(default = "default_typing_sweat_secs")]
+    pub typing_sweat_secs: u32,
 }
 
 fn default_water_reminder_mins() -> u32 {
@@ -27,6 +30,10 @@ fn default_water_reminder_mins() -> u32 {
 
 fn default_pomodoro_mins() -> u32 {
     25
+}
+
+fn default_typing_sweat_secs() -> u32 {
+    30
 }
 
 impl Default for PetPreferences {
@@ -40,6 +47,7 @@ impl Default for PetPreferences {
             water_reminder_mins: default_water_reminder_mins(),
             pomodoro_mins: default_pomodoro_mins(),
             typing_mode: TypingMode::Off,
+            typing_sweat_secs: default_typing_sweat_secs(),
         }
     }
 }

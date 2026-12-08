@@ -32,6 +32,17 @@ impl WorkArea {
     }
 }
 
+/// 桌宠可站立与漫步的水平支撑面（例如吸附在某个应用窗口顶边上）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerchSurface {
+    /// 支撑面左边界（逻辑像素）
+    pub left: f32,
+    /// 支撑面右边界（逻辑像素）
+    pub right: f32,
+    /// 支撑面顶边 Y 坐标（逻辑像素，小熊脚底贴合在此线）
+    pub top_y: f32,
+}
+
 /// 宠物窗口尺寸与物理参数配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PetConfig {
@@ -71,6 +82,8 @@ pub struct PetSimulation {
     pub kind: BearKind,
     pub config: PetConfig,
     pub work_area: WorkArea,
+    /// 当前挂载的窗口顶边支撑面；为 `None` 时默认站在屏幕任务栏上沿。
+    pub perch: Option<PerchSurface>,
     pub x: f32,
     pub y: f32,
     pub vx: f32,
@@ -110,6 +123,7 @@ impl PetSimulation {
             kind,
             config,
             work_area,
+            perch: None,
             x: clamped_x,
             y: floor_y,
             vx: 0.0,
@@ -126,11 +140,8 @@ impl PetSimulation {
             render_scale_y: 1.0,
             bob_y: 0.0,
             drag_sway_x: 0.0,
-            bubble: Some(match kind {
-                BearKind::Yier => "一二来贴贴啦~".to_string(),
-                BearKind::Bubu => "布布在岗陪伴中".to_string(),
-            }),
-            bubble_remaining: 3.5,
+            bubble: None,
+            bubble_remaining: 0.0,
             state_elapsed: 0.0,
             motion_time: match kind {
                 BearKind::Yier => 0.0,
@@ -149,6 +160,76 @@ impl PetSimulation {
         Self::floor_y_for(self.work_area, self.config)
     }
 
+    /// 当前站立支撑面（任务栏地板或挂载窗口顶边）对应的浮窗顶边 Y 坐标。
+    pub fn surface_floor_y(&self) -> f32 {
+        if let Some(perch) = self.perch {
+            perch.top_y - self.config.window_size + self.config.floor_overlap
+        } else {
+            self.floor_y()
+        }
+    }
+
+    /// 当前站立支撑面的水平可活动范围 `(min_x, max_x)`。
+    pub fn surface_bounds_x(&self) -> (f32, f32) {
+        if let Some(perch) = self.perch {
+            let win_w = self.config.window_size;
+            let min_x = perch.left - win_w * 0.14;
+            let max_x = perch.right - win_w * 0.86;
+            if max_x >= min_x {
+                (min_x, max_x)
+            } else {
+                let centered = (perch.left + perch.right - win_w) * 0.5;
+                (centered, centered)
+            }
+        } else {
+            let min_x = self.work_area.left;
+            let max_x = (self.work_area.right() - self.config.window_size).max(min_x);
+            (min_x, max_x)
+        }
+    }
+
+    /// 将桌宠吸附到目标窗口顶边，并触发 Q 弹着陆微动画。
+    pub fn dock_to_perch(&mut self, perch: PerchSurface) {
+        self.perch = Some(perch);
+        let (min_x, max_x) = self.surface_bounds_x();
+        self.x = self.x.clamp(min_x, max_x);
+        self.y = self.surface_floor_y();
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.drag_sway_x = 0.0;
+        self.scale_x = 1.16;
+        self.scale_y = 0.84;
+        self.set_action(PetAction::LandBounce);
+    }
+
+    /// 宿主窗口移动或缩放时同步更新支撑面，让桌宠保持相对水平位置平滑跟随。
+    pub fn update_perch(&mut self, next: PerchSurface) {
+        let prev_left = self.perch.map(|p| p.left).unwrap_or(next.left);
+        let dx = next.left - prev_left;
+        self.perch = Some(next);
+        let (min_x, max_x) = self.surface_bounds_x();
+        self.x = (self.x + dx).clamp(min_x, max_x);
+        if !matches!(self.action, PetAction::Drag | PetAction::Fall) {
+            self.y = self.surface_floor_y();
+        }
+    }
+
+    /// 解除窗口挂载；`start_fall` 为 true 且当前悬空时自然下落回任务栏。
+    pub fn undock(&mut self, start_fall: bool) {
+        if self.perch.take().is_none() {
+            return;
+        }
+        self.x = Self::clamp_x_for(self.x, self.work_area, self.config);
+        if start_fall && self.y < self.floor_y() - 2.0 {
+            self.vx = 0.0;
+            self.vy = 0.0;
+            self.drag_sway_x = 0.0;
+            self.set_action(PetAction::Fall);
+        } else if !matches!(self.action, PetAction::Drag | PetAction::Fall) {
+            self.y = self.floor_y();
+        }
+    }
+
     fn floor_y_for(work_area: WorkArea, config: PetConfig) -> f32 {
         work_area.bottom() - config.window_size + config.floor_overlap
     }
@@ -160,20 +241,23 @@ impl PetSimulation {
     }
 
     pub fn set_work_area(&mut self, work_area: WorkArea) {
-        let was_on_floor = (self.y - self.floor_y()).abs() <= 4.0;
+        let was_on_floor = self.perch.is_none() && (self.y - self.floor_y()).abs() <= 4.0;
         self.work_area = work_area;
-        self.x = Self::clamp_x_for(self.x, self.work_area, self.config);
-        if was_on_floor && !matches!(self.action, PetAction::Drag | PetAction::Fall) {
-            self.y = self.floor_y();
+        if self.perch.is_none() {
+            self.x = Self::clamp_x_for(self.x, self.work_area, self.config);
+            if was_on_floor && !matches!(self.action, PetAction::Drag | PetAction::Fall) {
+                self.y = self.floor_y();
+            }
         }
     }
 
     pub fn set_window_size(&mut self, window_size: f32) {
         self.config.window_size = window_size.clamp(120.0, 320.0);
         self.config.floor_overlap = (self.config.window_size * 0.068).round();
-        self.x = Self::clamp_x_for(self.x, self.work_area, self.config);
+        let (min_x, max_x) = self.surface_bounds_x();
+        self.x = self.x.clamp(min_x, max_x);
         if !matches!(self.action, PetAction::Drag | PetAction::Fall) {
-            self.y = self.floor_y();
+            self.y = self.surface_floor_y();
         }
     }
 
@@ -186,16 +270,17 @@ impl PetSimulation {
     }
 
     pub fn snap_to_floor(&mut self) {
+        self.perch = None;
         self.x = Self::clamp_x_for(self.x, self.work_area, self.config);
         self.y = self.floor_y();
         self.vx = 0.0;
         self.vy = 0.0;
         self.drag_sway_x = 0.0;
         self.set_action(PetAction::LandBounce);
-        self.show_bubble("着陆成功！", 2.0);
     }
 
     pub fn begin_drag(&mut self) {
+        self.perch = None;
         self.vx = 0.0;
         self.vy = 0.0;
         self.set_action(PetAction::Drag);
@@ -263,8 +348,8 @@ impl PetSimulation {
             self.scale_x = 1.09;
             self.scale_y = 0.92;
             let line = match self.kind {
-                BearKind::Yier => "嘿嘿，摸头好舒服♡",
-                BearKind::Bubu => "收到贴贴能量 ✓",
+                BearKind::Yier => "嘿嘿，摸头好舒服~",
+                BearKind::Bubu => "收到贴贴能量！",
             };
             self.show_bubble(line, 2.2);
         }
@@ -371,14 +456,16 @@ impl PetSimulation {
                 }
             }
             PetAction::Idle => {
-                self.y = self.floor_y();
+                self.y = self.surface_floor_y();
                 if self.state_elapsed >= self.next_decision_at {
                     let roll = self.next_unit_f32();
-                    if self.patrol_enabled && roll < 0.65 {
-                        // 决定向左或向右漫步
-                        let min_x = self.work_area.left + 40.0;
-                        let max_x = (self.work_area.right() - self.config.window_size - 40.0)
-                            .max(min_x);
+                    let (bound_min, bound_max) = self.surface_bounds_x();
+                    let can_walk = self.patrol_enabled && (bound_max - bound_min) >= 24.0;
+                    if can_walk && roll < 0.65 {
+                        // 决定向左或向右漫步（在窗口顶边上同样可优雅往返）
+                        let margin = if self.perch.is_some() { 6.0 } else { 40.0 };
+                        let min_x = (bound_min + margin).min(bound_max);
+                        let max_x = (bound_max - margin).max(min_x);
                         let dir = if self.x <= min_x {
                             Facing::Right
                         } else if self.x >= max_x || self.next_unit_f32() < 0.5 {
@@ -392,7 +479,11 @@ impl PetSimulation {
                             Facing::Right => self.config.walk_speed,
                         };
                         self.set_action(PetAction::Walk);
-                        self.next_decision_at = 2.4 + self.next_unit_f32() * 3.8;
+                        self.next_decision_at = if self.perch.is_some() {
+                            1.8 + self.next_unit_f32() * 2.6
+                        } else {
+                            2.4 + self.next_unit_f32() * 3.8
+                        };
                     } else if roll > 0.86 {
                         self.set_action(PetAction::Sleep);
                         self.next_decision_at = 5.0 + self.next_unit_f32() * 4.0;
@@ -403,15 +494,14 @@ impl PetSimulation {
                 }
             }
             PetAction::Walk => {
-                if !self.patrol_enabled {
+                let (min_x, max_x) = self.surface_bounds_x();
+                if !self.patrol_enabled || (max_x - min_x) < 16.0 {
                     self.vx = 0.0;
                     self.set_action(PetAction::Idle);
                 } else {
-                    self.y = self.floor_y();
+                    self.y = self.surface_floor_y();
                     self.x += self.vx * dt;
 
-                    let min_x = self.work_area.left;
-                    let max_x = (self.work_area.right() - self.config.window_size).max(min_x);
                     if self.x <= min_x {
                         self.x = min_x;
                         self.facing = Facing::Right;
@@ -595,5 +685,49 @@ mod tests {
         sim.step(0.05);
         assert_eq!(sim.facing, Facing::Right);
         assert!(sim.vx > 0.0);
+    }
+
+    #[test]
+    fn docked_pet_patrols_perch_follows_window_and_falls_on_undock() {
+        let area = WorkArea {
+            left: 0.0,
+            top: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let mut sim = PetSimulation::new(BearKind::Yier, area, 500.0, PetConfig::default());
+        let perch = PerchSurface {
+            left: 300.0,
+            right: 900.0,
+            top_y: 260.0,
+        };
+        sim.dock_to_perch(perch);
+        assert_eq!(sim.action, PetAction::LandBounce);
+        assert!((sim.y - (260.0 - 180.0 + 12.0)).abs() < 0.01);
+
+        // 宿主窗口向右下方平移时，桌宠保持相对水平位置平滑跟随
+        let prev_x = sim.x;
+        sim.update_perch(PerchSurface {
+            left: 420.0,
+            right: 1020.0,
+            top_y: 310.0,
+        });
+        assert!((sim.x - (prev_x + 120.0)).abs() < 0.01);
+        assert!((sim.y - (310.0 - 180.0 + 12.0)).abs() < 0.01);
+
+        // 在宿主窗口顶边漫步到左边界时折返
+        sim.action = PetAction::Walk;
+        sim.x = sim.surface_bounds_x().0;
+        sim.facing = Facing::Left;
+        sim.vx = -sim.config.walk_speed;
+        sim.next_decision_at = 10.0;
+        sim.step(0.05);
+        assert_eq!(sim.facing, Facing::Right);
+        assert!(sim.vx > 0.0);
+
+        // 宿主关闭/最小化脱附后自然进入自由落体回到任务栏
+        sim.undock(true);
+        assert!(sim.perch.is_none());
+        assert_eq!(sim.action, PetAction::Fall);
     }
 }

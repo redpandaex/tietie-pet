@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tietie_core::{KeyId, TypingSnapshot, TypingTracker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CAPITAL};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
@@ -105,6 +105,12 @@ impl RawKeyboardMonitor {
         }
     }
 
+    pub fn set_sweat_threshold_secs(&self, secs: u32) {
+        if let Ok(mut state) = self.sink.state.lock() {
+            state.tracker.set_sweat_threshold_secs(secs);
+        }
+    }
+
     pub fn snapshot(&self) -> TypingSnapshot {
         match self.sink.state.lock() {
             Ok(mut state) => {
@@ -130,7 +136,9 @@ impl RawKeyboardMonitor {
                         state.tracker.record_key_event(key, false, now);
                     }
                 }
-                state.tracker.snapshot(now)
+                let mut snap = state.tracker.snapshot(now);
+                snap.caps_lock_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
+                snap
             }
             Err(_) => TypingSnapshot::default(),
         }

@@ -49,9 +49,9 @@ pub enum DisplayMode {
 impl DisplayMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Dual => "双熊同屏（一二 + 布布）",
-            Self::YierOnly => "只要一二（白熊）",
-            Self::BubuOnly => "只要布布（棕熊）",
+            Self::Dual => "双熊同屏",
+            Self::YierOnly => "只要一二",
+            Self::BubuOnly => "只要布布",
         }
     }
 
@@ -95,7 +95,7 @@ impl SnackKind {
 
     pub const fn reaction_line(self, kind: BearKind) -> &'static str {
         match (self, kind) {
-            (Self::MilkTea, BearKind::Yier) => "珍珠奶茶太好喝啦♡",
+            (Self::MilkTea, BearKind::Yier) => "珍珠奶茶太好喝啦~",
             (Self::MilkTea, BearKind::Bubu) => "半糖少冰刚刚好~",
             (Self::StrawberryCake, BearKind::Yier) => "草莓蛋糕一人一半！",
             (Self::StrawberryCake, BearKind::Bubu) => "最甜的草莓留给一二",
@@ -125,8 +125,8 @@ impl DuoSceneKind {
 
     pub const fn bubble_text(self) -> &'static str {
         match self {
-            Self::Hug => "一二布布贴贴抱抱♡",
-            Self::SnackShare => "草莓蛋糕一人一半♡",
+            Self::Hug => "一二布布贴贴抱抱~",
+            Self::SnackShare => "草莓蛋糕一人一半~",
         }
     }
 }

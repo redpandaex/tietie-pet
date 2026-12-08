@@ -10,22 +10,28 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
-    size,
+    Context, MouseButton, MouseDownEvent, ObjectFit, ScrollWheelEvent, Window, div, img,
+    prelude::*, px, rgb, size,
 };
 use tietie_assets::FramePlayer;
 use tietie_core::{
-    BearKind, DuoSceneKind, Facing, PetAction, PetConfig, PetSimulation, SnackKind, TypingTier,
-    WorkArea, ambient_line,
+    BearKind, DuoSceneKind, Facing, PerchSurface, PetAction, PetConfig, PetSimulation, SnackKind,
+    TypingTier, WorkArea, ambient_line,
 };
 
 use crate::keyboard_ui::{KeyboardTheme, keyboard_metrics, render_mini_keyboard};
-use crate::platform::{self, NativeWindowHandle, PhysicalPoint, RawKeyboardMonitor};
+use crate::platform::{
+    self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint,
+    RawKeyboardMonitor,
+};
 use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ProximityAction};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
+const PAUSED_TICK_INTERVAL: Duration = Duration::from_millis(160);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
+const DOCK_SNAP_ABOVE_DIP: f32 = 52.0;
+const DOCK_SNAP_BELOW_DIP: f32 = 64.0;
 pub const SOLO_TYPING_BASE_W: f32 = 238.0;
 const SOLO_TYPING_BASE_H: f32 = 248.0;
 
@@ -36,11 +42,13 @@ enum PointerState {
         start_cursor: PhysicalPoint,
         start_origin_x: f32,
         start_origin_y: f32,
+        start_scale: f32,
     },
     Dragging {
         start_cursor: PhysicalPoint,
         start_origin_x: f32,
         start_origin_y: f32,
+        start_scale: f32,
     },
 }
 
@@ -55,6 +63,10 @@ pub struct PetOverlayView {
     click_through: bool,
     paused_for_duo: bool,
     typing_solo: bool,
+    docked_host: Option<DockedWindowTarget>,
+    solo_dock_offset_x: f32,
+    hidden_by_dock_occlusion: bool,
+    dock_poll_counter: u32,
     pet_scale: f32,
     scale_factor: f32,
     elapsed: f32,
@@ -98,6 +110,10 @@ impl PetOverlayView {
             click_through,
             paused_for_duo: false,
             typing_solo: false,
+            docked_host: None,
+            solo_dock_offset_x: 0.0,
+            hidden_by_dock_occlusion: false,
+            dock_poll_counter: 0,
             pet_scale: pet_scale.clamp(0.75, 1.5),
             scale_factor,
             elapsed: 0.0,
@@ -114,15 +130,21 @@ impl PetOverlayView {
             },
         };
 
-        // 60Hz 驱动物理模拟、自定义拖拽追踪与帧动画推进
+        // 60Hz 驱动物理模拟、自定义拖拽追踪与帧动画推进；隐藏态自动降频减少后台唤醒
         cx.spawn(async move |this, cx| {
+            let mut interval = TICK_INTERVAL;
             loop {
-                cx.background_executor().timer(TICK_INTERVAL).await;
-                let ok = this.update(cx, |view, cx| {
-                    view.tick(cx);
-                });
-                if ok.is_err() {
-                    break;
+                cx.background_executor().timer(interval).await;
+                let res = this.update(cx, |view, cx| view.tick(cx));
+                match res {
+                    Ok(paused) => {
+                        interval = if paused {
+                            PAUSED_TICK_INTERVAL
+                        } else {
+                            TICK_INTERVAL
+                        };
+                    }
+                    Err(_) => break,
                 }
             }
         })
@@ -155,6 +177,9 @@ impl PetOverlayView {
     pub fn set_paused_for_duo(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.paused_for_duo = paused;
         if paused {
+            self.docked_host = None;
+            self.hidden_by_dock_occlusion = false;
+            self.sim.undock(false);
             self.pointer = PointerState::Idle;
             self.sim.vx = 0.0;
             self.sim.vy = 0.0;
@@ -162,6 +187,219 @@ impl PetOverlayView {
         }
         self.last_tick = Instant::now();
         cx.notify();
+    }
+
+    /// 计算挂载到窗口顶边时的有效落脚 Y 坐标：
+    /// 普通浮动窗直接落在窗口外顶边 `host_top`；若窗口最大化或贴近屏顶，则轻贴屏顶内缘确保小熊完整可见、不裁切耳朵。
+    fn effective_dock_top_y(&self, host_top: f32, work_area: WorkArea) -> f32 {
+        let win_h = self.current_window_h();
+        if self.typing_solo {
+            let bottom_pad = (12.0 * self.pet_scale).round();
+            let top_transparent = 20.0 * self.pet_scale;
+            let min_top = work_area.top + win_h - bottom_pad - top_transparent;
+            host_top.max(min_top)
+        } else {
+            let top_transparent = 30.0 * self.pet_scale;
+            let min_top = work_area.top + win_h - self.sim.config.floor_overlap - top_transparent;
+            host_top.max(min_top)
+        }
+    }
+
+    fn solo_dock_bounds_x(host_left: f32, host_right: f32, win_w: f32) -> (f32, f32) {
+        let min_x = host_left - win_w * 0.10;
+        let max_x = host_right - win_w * 0.90;
+        if max_x >= min_x {
+            (min_x, max_x)
+        } else {
+            let centered = (host_left + host_right - win_w) * 0.5;
+            (centered, centered)
+        }
+    }
+
+    fn clear_dock(&mut self, start_fall: bool) {
+        self.docked_host = None;
+        if self.hidden_by_dock_occlusion {
+            self.hidden_by_dock_occlusion = false;
+            if !self.paused_for_duo
+                && let Some(handle) = self.native_handle
+            {
+                platform::set_window_visible(handle, true);
+            }
+        }
+        if self.typing_solo {
+            let win_w = self.current_window_w();
+            let win_h = self.current_window_h();
+            let min_x = self.sim.work_area.left;
+            let max_x = (self.sim.work_area.right() - win_w).max(min_x);
+            let min_y = self.sim.work_area.top;
+            let max_y = (self.sim.work_area.bottom() - win_h + (8.0 * self.pet_scale).round())
+                .max(min_y);
+            self.sim.x = self.sim.x.clamp(min_x, max_x);
+            self.sim.y = self.sim.y.clamp(min_y, max_y);
+            if let Some(handle) = self.native_handle {
+                platform::move_window_logical(
+                    handle,
+                    self.sim.x,
+                    self.sim.y,
+                    self.scale_factor,
+                    false,
+                );
+            }
+        } else {
+            self.sim.undock(start_fall);
+        }
+    }
+
+    fn try_dock_after_drag(
+        &mut self,
+        origin_scale: f32,
+        release_cursor: Option<PhysicalPoint>,
+    ) -> bool {
+        let win_w = self.current_window_w();
+        let win_h = self.current_window_h();
+        let bottom_pad = if self.typing_solo {
+            (12.0 * self.pet_scale).round()
+        } else {
+            self.sim.config.floor_overlap
+        };
+        let actual_dpi = self
+            .native_handle
+            .map(|h| platform::work_area_for_window(h).1)
+            .unwrap_or(origin_scale)
+            .max(0.5);
+        let origin_phys_x = (self.sim.x * origin_scale).round() as i32;
+        let origin_phys_y = (self.sim.y * origin_scale).round() as i32;
+        let foot_x_phys = origin_phys_x + (win_w * 0.5 * actual_dpi).round() as i32;
+        let foot_y_phys = origin_phys_y + ((win_h - bottom_pad) * actual_dpi).round() as i32;
+        let (cursor_x_phys, cursor_y_phys) = release_cursor
+            .map(|pt| (pt.x, pt.y))
+            .unwrap_or((foot_x_phys, foot_y_phys));
+
+        let Some(target) = platform::find_dock_target_physical(
+            foot_x_phys,
+            foot_y_phys,
+            cursor_x_phys,
+            cursor_y_phys,
+            DOCK_SNAP_ABOVE_DIP,
+            DOCK_SNAP_BELOW_DIP,
+        ) else {
+            return false;
+        };
+
+        let target_scale = target.dpi_scale.max(0.5);
+        self.scale_factor = target_scale;
+        self.sim.set_work_area(target.work_area);
+
+        let host_left = target.rect.left as f32 / target_scale;
+        let host_right = target.rect.right as f32 / target_scale;
+        let host_top = self.effective_dock_top_y(
+            target.rect.top as f32 / target_scale,
+            target.work_area,
+        );
+        let foot_x_log = foot_x_phys as f32 / target_scale;
+
+        if self.typing_solo {
+            let (min_x, max_x) = Self::solo_dock_bounds_x(host_left, host_right, win_w);
+            self.sim.x = (foot_x_log - win_w * 0.5).clamp(min_x, max_x);
+            self.sim.y = host_top - win_h + bottom_pad + 1.0;
+            self.solo_dock_offset_x = self.sim.x - host_left;
+        } else {
+            self.sim.x = foot_x_log - win_w * 0.5;
+            self.sim.dock_to_perch(PerchSurface {
+                left: host_left,
+                right: host_right,
+                top_y: host_top,
+            });
+        }
+
+        self.docked_host = Some(target);
+        self.hidden_by_dock_occlusion = false;
+        self.dock_poll_counter = 0;
+
+        if let Some(handle) = self.native_handle {
+            platform::move_window_logical(handle, self.sim.x, self.sim.y, target_scale, true);
+        }
+        true
+    }
+
+    fn poll_docked_host(&mut self) -> bool {
+        let Some(mut target) = self.docked_host else {
+            return false;
+        };
+        self.dock_poll_counter = self.dock_poll_counter.wrapping_add(1);
+        let poll_stride = if self.hidden_by_dock_occlusion { 1 } else { 2 };
+        if !self.dock_poll_counter.is_multiple_of(poll_stride) {
+            return false;
+        }
+
+        let win_w = self.current_window_w();
+        let win_h = self.current_window_h();
+        let sample_x_phys =
+            ((self.sim.x + win_w * 0.5) * self.scale_factor.max(0.5)).round() as i32;
+
+        match platform::poll_docked_window(target, sample_x_phys) {
+            DockedWindowStatus::Visible {
+                rect,
+                work_area,
+                dpi_scale,
+            } => {
+                let s = dpi_scale.max(0.5);
+                target.rect = rect;
+                target.work_area = work_area;
+                target.dpi_scale = s;
+                self.docked_host = Some(target);
+                self.scale_factor = s;
+                self.sim.set_work_area(work_area);
+
+                let host_left = rect.left as f32 / s;
+                let host_right = rect.right as f32 / s;
+                let host_top = self.effective_dock_top_y(rect.top as f32 / s, work_area);
+
+                let prev_x = self.sim.x;
+                let prev_y = self.sim.y;
+                if self.typing_solo {
+                    let bottom_pad = (12.0 * self.pet_scale).round();
+                    let (min_x, max_x) = Self::solo_dock_bounds_x(host_left, host_right, win_w);
+                    self.sim.x = (host_left + self.solo_dock_offset_x).clamp(min_x, max_x);
+                    self.sim.y = host_top - win_h + bottom_pad + 1.0;
+                } else {
+                    self.sim.update_perch(PerchSurface {
+                        left: host_left,
+                        right: host_right,
+                        top_y: host_top,
+                    });
+                }
+
+                let moved = (self.sim.x - prev_x).abs() >= 0.25
+                    || (self.sim.y - prev_y).abs() >= 0.25;
+                let restored = self.hidden_by_dock_occlusion;
+                if restored {
+                    self.hidden_by_dock_occlusion = false;
+                }
+                if (moved || restored)
+                    && let Some(handle) = self.native_handle
+                {
+                    platform::move_window_logical(handle, self.sim.x, self.sim.y, s, restored);
+                    if restored && !self.paused_for_duo {
+                        platform::set_window_visible(handle, true);
+                    }
+                }
+                moved || restored
+            }
+            DockedWindowStatus::Occluded => {
+                if !self.hidden_by_dock_occlusion {
+                    self.hidden_by_dock_occlusion = true;
+                    if let Some(handle) = self.native_handle {
+                        platform::set_window_visible(handle, false);
+                    }
+                }
+                false
+            }
+            DockedWindowStatus::Detached => {
+                self.clear_dock(!self.typing_solo);
+                true
+            }
+        }
     }
 
     /// 切换单熊独立键盘同步模式并同步调整窗口高度与贴底坐标。
@@ -174,6 +412,7 @@ impl PetOverlayView {
         if self.typing_solo == enabled {
             return;
         }
+        self.clear_dock(false);
         let prev_w = self.current_window_w();
         let prev_center_x = self.sim.x + prev_w * 0.5;
         self.typing_solo = enabled;
@@ -210,17 +449,47 @@ impl PetOverlayView {
         let win_w = self.current_window_w();
         let win_h = self.current_window_h();
         self.sim.set_window_size((180.0 * self.pet_scale).round());
-        let max_x = (self.sim.work_area.right() - win_w).max(self.sim.work_area.left);
-        self.sim.x = (anchor_center_x - win_w * 0.5).clamp(self.sim.work_area.left, max_x);
-        if self.typing_solo {
-            self.sim.y = self.sim.work_area.bottom() - win_h + (8.0 * self.pet_scale).round();
-        } else if !matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
-            self.sim.y = self.sim.floor_y();
+
+        if let Some(target) = self.docked_host {
+            let s = target.dpi_scale.max(0.5);
+            let host_left = target.rect.left as f32 / s;
+            let host_right = target.rect.right as f32 / s;
+            let host_top = self.effective_dock_top_y(target.rect.top as f32 / s, target.work_area);
+            if self.typing_solo {
+                let bottom_pad = (12.0 * self.pet_scale).round();
+                let (min_x, max_x) = Self::solo_dock_bounds_x(host_left, host_right, win_w);
+                self.sim.x = (anchor_center_x - win_w * 0.5).clamp(min_x, max_x);
+                self.sim.y = host_top - win_h + bottom_pad + 1.0;
+                self.solo_dock_offset_x = self.sim.x - host_left;
+            } else {
+                self.sim.update_perch(PerchSurface {
+                    left: host_left,
+                    right: host_right,
+                    top_y: host_top,
+                });
+                let (min_x, max_x) = self.sim.surface_bounds_x();
+                self.sim.x = (anchor_center_x - win_w * 0.5).clamp(min_x, max_x);
+                self.sim.y = self.sim.surface_floor_y();
+            }
+        } else {
+            let max_x = (self.sim.work_area.right() - win_w).max(self.sim.work_area.left);
+            self.sim.x = (anchor_center_x - win_w * 0.5).clamp(self.sim.work_area.left, max_x);
+            if self.typing_solo {
+                self.sim.y = self.sim.work_area.bottom() - win_h + (8.0 * self.pet_scale).round();
+            } else if !matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+                self.sim.y = self.sim.floor_y();
+            }
         }
+
         window.resize(size(px(win_w), px(win_h)));
         if let Some(handle) = self.native_handle {
-            let (area, dpi_scale) = platform::work_area_for_window(handle);
-            self.sim.set_work_area(area);
+            let dpi_scale = if let Some(target) = self.docked_host {
+                target.dpi_scale.max(0.5)
+            } else {
+                let (area, dpi) = platform::work_area_for_window(handle);
+                self.sim.set_work_area(area);
+                dpi
+            };
             self.scale_factor = dpi_scale;
             platform::move_and_resize_window_logical(
                 handle,
@@ -242,6 +511,9 @@ impl PetOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.paused_for_duo = false;
+        self.docked_host = None;
+        self.hidden_by_dock_occlusion = false;
+        self.sim.undock(false);
         self.pointer = PointerState::Idle;
         self.last_tick = Instant::now();
         self.sim.set_work_area(work_area);
@@ -285,6 +557,9 @@ impl PetOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.paused_for_duo = false;
+        self.docked_host = None;
+        self.hidden_by_dock_occlusion = false;
+        self.sim.undock(false);
         self.pointer = PointerState::Idle;
         self.sim.set_work_area(work_area);
         let win_w = self.current_window_w();
@@ -320,8 +595,8 @@ impl PetOverlayView {
     pub fn trigger_pat_reaction(&mut self, cx: &mut Context<Self>) {
         if self.typing_solo || matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
             let line = match self.kind {
-                BearKind::Yier => "边打字边摸头好开心♡",
-                BearKind::Bubu => "收到贴贴能量 ✓",
+                BearKind::Yier => "边打字边摸头好开心~",
+                BearKind::Bubu => "收到贴贴能量！",
             };
             self.sim.show_bubble(line, 2.0);
         } else {
@@ -344,7 +619,7 @@ impl PetOverlayView {
 
     pub fn on_duo_proximity_greet(&mut self, cx: &mut Context<Self>) {
         let line = match self.kind {
-            BearKind::Yier => "布布贴贴♡",
+            BearKind::Yier => "布布贴贴~",
             BearKind::Bubu => "贴贴抱抱~",
         };
         if self.typing_solo {
@@ -374,10 +649,11 @@ impl PetOverlayView {
                 start_cursor: cursor,
                 start_origin_x: self.sim.x,
                 start_origin_y: self.sim.y,
+                start_scale: self.scale_factor.max(0.5),
             };
         } else {
             if self.typing_solo {
-                self.sim.show_bubble("敲字加油♡", 2.0);
+                self.sim.show_bubble("敲字加油~", 2.0);
             } else {
                 self.sim.on_pat();
             }
@@ -395,13 +671,30 @@ impl PetOverlayView {
         if self.click_through {
             return;
         }
-        cx.defer(state::open_or_focus_companion);
+        cx.defer(state::open_quick_menu_at_cursor);
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.click_through || !event.modifiers.control {
+            return;
+        }
+        let dy: f32 = event.delta.pixel_delta(px(20.0)).y.into();
+        if dy.abs() < 0.5 {
+            return;
+        }
+        let step = if dy > 0.0 { 1 } else { -1 };
+        cx.defer(move |cx| state::step_pet_scale(step, cx));
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         if self.paused_for_duo {
             self.last_tick = Instant::now();
-            return;
+            return true;
         }
 
         let now = Instant::now();
@@ -409,9 +702,10 @@ impl PetOverlayView {
         self.last_tick = now;
         self.elapsed += dt;
 
-        // 定期刷新显示器工作区（应对任务栏自动隐藏/分辨率变更/多屏拖拽）
+        // 定期刷新显示器工作区（未挂载时应对任务栏自动隐藏/分辨率变更/多屏拖拽）
         self.work_area_sync_counter = self.work_area_sync_counter.wrapping_add(1);
-        if self.work_area_sync_counter.is_multiple_of(45)
+        if self.docked_host.is_none()
+            && self.work_area_sync_counter.is_multiple_of(45)
             && let Some(handle) = self.native_handle
         {
             let (area, scale) = platform::work_area_for_window(handle);
@@ -428,13 +722,14 @@ impl PetOverlayView {
                 start_cursor,
                 start_origin_x,
                 start_origin_y,
+                start_scale,
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
                     if self.typing_solo {
                         let line = match self.kind {
-                            BearKind::Yier => "打字能量 +1 ♡",
-                            BearKind::Bubu => "继续保持节奏 ✓",
+                            BearKind::Yier => "打字能量 +1~",
+                            BearKind::Bubu => "继续保持节奏！",
                         };
                         self.sim.show_bubble(line, 2.0);
                     } else {
@@ -442,13 +737,16 @@ impl PetOverlayView {
                     }
                     pat_triggered = true;
                 } else if let Some(cur) = platform::cursor_pos_physical() {
-                    let dx = (cur.x - start_cursor.x) as f32 / self.scale_factor.max(0.5);
-                    let dy = (cur.y - start_cursor.y) as f32 / self.scale_factor.max(0.5);
+                    let dx = (cur.x - start_cursor.x) as f32 / start_scale;
+                    let dy = (cur.y - start_cursor.y) as f32 / start_scale;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_LOGICAL {
+                        self.clear_dock(false);
+                        self.scale_factor = start_scale;
                         self.pointer = PointerState::Dragging {
                             start_cursor,
                             start_origin_x,
                             start_origin_y,
+                            start_scale,
                         };
                         if self.typing_solo {
                             self.sim.x = start_origin_x + dx;
@@ -466,20 +764,37 @@ impl PetOverlayView {
                 start_cursor,
                 start_origin_x,
                 start_origin_y,
+                start_scale,
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
-                    if let Some(handle) = self.native_handle {
-                        let (area, scale) = platform::work_area_for_window(handle);
-                        self.scale_factor = scale;
-                        self.sim.set_work_area(area);
+                    let release_cursor = platform::cursor_pos_physical();
+                    if let Some(cur) = release_cursor {
+                        let dx = (cur.x - start_cursor.x) as f32 / start_scale;
+                        let dy = (cur.y - start_cursor.y) as f32 / start_scale;
+                        self.sim.x = start_origin_x + dx;
+                        self.sim.y = start_origin_y + dy;
                     }
-                    if !self.typing_solo {
-                        self.sim.end_drag();
+                    self.scale_factor = start_scale;
+                    if !self.try_dock_after_drag(start_scale, release_cursor) {
+                        if let Some(handle) = self.native_handle {
+                            let (area, scale) = platform::work_area_for_window(handle);
+                            if (scale - start_scale).abs() > 0.01 {
+                                let ratio = start_scale / scale.max(0.5);
+                                self.sim.x *= ratio;
+                                self.sim.y *= ratio;
+                            }
+                            self.scale_factor = scale;
+                            self.sim.set_work_area(area);
+                        }
+                        if !self.typing_solo {
+                            self.sim.end_drag();
+                        }
                     }
                 } else if let Some(cur) = platform::cursor_pos_physical() {
-                    let dx = (cur.x - start_cursor.x) as f32 / self.scale_factor.max(0.5);
-                    let dy = (cur.y - start_cursor.y) as f32 / self.scale_factor.max(0.5);
+                    let dx = (cur.x - start_cursor.x) as f32 / start_scale;
+                    let dy = (cur.y - start_cursor.y) as f32 / start_scale;
+                    self.scale_factor = start_scale;
                     if self.typing_solo {
                         self.sim.x = start_origin_x + dx;
                         self.sim.y = start_origin_y + dy;
@@ -494,6 +809,14 @@ impl PetOverlayView {
 
         if pat_triggered {
             state::record_pat(cx);
+        }
+
+        if matches!(self.pointer, PointerState::Idle) && self.docked_host.is_some() {
+            let _ = self.poll_docked_host();
+        }
+
+        if self.hidden_by_dock_occlusion {
+            return true;
         }
 
         // 单熊键盘模式：跳过常规漫步/重力/合体逻辑，仅推进气泡倒计时与拖拽坐标更新
@@ -520,7 +843,7 @@ impl PetOverlayView {
                 self.sim.y = saved_y;
             }
             cx.notify();
-            return;
+            return false;
         }
 
         let outcome = self.sim.step(dt);
@@ -562,8 +885,9 @@ impl PetOverlayView {
                 );
             }
             let floor_dist = (self.sim.floor_y() - self.sim.y).abs();
-            let can_greet =
-                !moved_by_drag && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall);
+            let can_greet = !moved_by_drag
+                && self.docked_host.is_none()
+                && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall);
             match state::report_overlay_position(
                 self.kind,
                 self.sim.center_x(),
@@ -589,6 +913,7 @@ impl PetOverlayView {
         let _frame_advanced = self.player.advance(dt, clip.fps, clip.len(), clip.looping);
 
         cx.notify();
+        false
     }
 
     fn render_solo_typing(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -604,14 +929,20 @@ impl PetOverlayView {
 
         let sprite_size = (150.0 * self.pet_scale).round();
         // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到奶白键盘上沿内 2px
-        let torso_from_bottom = sprite_size * (20.0 / 256.0);
+        let press_squash = snap.solo_pulse.max(0.0);
+        let sprite_w = sprite_size * (1.0 + 0.018 * press_squash);
+        let sprite_h = sprite_size * (1.0 - 0.022 * press_squash);
+        let torso_from_bottom = sprite_h * (20.0 / 256.0);
         let press_down = snap.solo_pulse * 1.9 * self.pet_scale;
+        let desk_recoil = snap.desk_recoil * 1.1 * self.pet_scale;
+        let lean_px = snap.solo_lean_x * 2.8 * self.pet_scale;
         let breath = match snap.tier {
             TypingTier::Idle => (self.elapsed * 2.3).sin() * 1.0 * self.pet_scale,
             TypingTier::Sweat => (self.elapsed * 3.1).sin() * 0.55 * self.pet_scale,
             _ => 0.0,
         };
-        let sprite_bottom = (shadow_pad_b + kb_m.total_height
+        let kb_bottom = (shadow_pad_b - desk_recoil).max(2.0);
+        let sprite_bottom = (kb_bottom + kb_m.total_height
             - 2.0 * self.pet_scale
             - torso_from_bottom
             - press_down
@@ -636,19 +967,20 @@ impl PetOverlayView {
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             // 下层：现代奶白 3D 迷你机械键盘（清晰单字符刻字 + 角色专属柔光余晖与涟漪星尘）
             .child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(shadow_pad_b))
+                    .bottom(px(kb_bottom))
                     .opacity(opacity)
                     .flex()
                     .justify_center()
                     .child(render_mini_keyboard(&snap, kb_w, true, theme)),
             )
-            // 上层：Bongo Cat 趴键盘小熊（平直胸口紧贴键盘上沿，拍键小爪自然跨在键盘顶缘）
+            // 上层：Bongo Cat 趴键盘小熊（平直胸口紧贴键盘上沿，击键时朝按键方向自然微倾 + 弹性微压）
             .child(
                 div()
                     .absolute()
@@ -660,7 +992,9 @@ impl PetOverlayView {
                     .justify_center()
                     .child(
                         div()
-                            .size(px(sprite_size))
+                            .ml(px(lean_px))
+                            .w(px(sprite_w))
+                            .h(px(sprite_h))
                             .child(img(frame_image).size_full().object_fit(ObjectFit::Contain)),
                     ),
             )
@@ -689,23 +1023,6 @@ impl PetOverlayView {
                                 .text_color(rgb(0x5C4338))
                                 .child(text),
                         ),
-                )
-            })
-            .when(self.click_through, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom(px(6.0))
-                        .right(px(6.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(rgba(0x3C2922CC))
-                        .font_family("Microsoft YaHei UI")
-                        .text_size(px(10.5))
-                        .line_height(px(13.0))
-                        .text_color(rgb(0xFFFAF3))
-                        .child("穿透"),
                 )
             })
     }
@@ -838,6 +1155,7 @@ impl Render for PetOverlayView {
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .child(
                 div()
                     .w(px(sprite_w))
@@ -860,23 +1178,6 @@ impl Render for PetOverlayView {
                         .flex()
                         .justify_center()
                         .child(bubble),
-                )
-            })
-            .when(self.click_through, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom(px(6.0))
-                        .right(px(6.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(rgba(0x3C2922CC))
-                        .font_family("Microsoft YaHei UI")
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(rgb(0xFFFAF3))
-                        .child("穿透"),
                 )
             })
             .into_any_element()

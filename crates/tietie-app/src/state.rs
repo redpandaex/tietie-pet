@@ -22,6 +22,7 @@ use crate::companion::CompanionView;
 use crate::duo_overlay::DuoOverlayView;
 use crate::overlay::{PetOverlayView, SOLO_TYPING_BASE_W};
 use crate::platform::{self, NativeWindowHandle, RawKeyboardMonitor};
+use crate::quick_menu::{QUICK_MENU_H, QUICK_MENU_W, QuickMenuView};
 use crate::sprites::SpriteCache;
 use crate::typing_duo_overlay::{DUO_TYPING_BASE_H, DUO_TYPING_BASE_W, DuoTypingOverlayView};
 
@@ -70,9 +71,12 @@ pub struct AppState {
     pub duo_overlay: Option<DuoSlot>,
     pub duo_typing: Option<DuoTypingSlot>,
     pub companion: Option<WindowHandle<CompanionView>>,
+    pub quick_menu: Option<WindowHandle<QuickMenuView>>,
     pub tray: Option<Tray>,
     pub pet_config: PetConfig,
     pub reminders: ReminderRuntime,
+    /// 存档可写守卫：若既有 profile.json 解析失败则保留原件，避免自动保存静默覆写。
+    pub can_persist_profile: bool,
     /// 双熊贴贴冷却（避免连续反复合体）
     pub last_tietie_epoch_ms: u128,
 }
@@ -82,13 +86,25 @@ impl Global for AppState {}
 impl AppState {
     pub fn init(assets_root: PathBuf) -> anyhow::Result<Self> {
         let store = JsonProfileStore::new(JsonProfileStore::default_app_path());
-        let mut save = store.load().unwrap_or_default();
+        let (mut save, can_persist_profile) = match store.load() {
+            Ok(loaded) => (loaded, true),
+            Err(err) => {
+                log::error!(
+                    "failed to load profile at {}, keeping original file untouched: {err:#}",
+                    store.path().display()
+                );
+                (SaveState::default(), false)
+            }
+        };
         // 安全保护：每次启动默认关闭鼠标穿透，避免用户找不到关闭入口
         save.preferences.click_through = false;
         let clamped_scale = save.preferences.scale.clamp(0.75, 1.5);
         save.preferences.scale = clamped_scale;
         let pomodoro_mins = save.preferences.pomodoro_mins.clamp(5, 90);
         save.preferences.pomodoro_mins = pomodoro_mins;
+        if save.preferences.typing_mode == TypingMode::DuoShared {
+            save.preferences.display_mode = DisplayMode::Dual;
+        }
 
         let mut pet_config = PetConfig::default();
         pet_config.window_size = (180.0 * clamped_scale).round();
@@ -96,6 +112,7 @@ impl AppState {
 
         let sprites = SpriteCache::load(&assets_root)?;
         let raw_keyboard = RawKeyboardMonitor::start();
+        raw_keyboard.set_sweat_threshold_secs(save.preferences.typing_sweat_secs);
         raw_keyboard.set_enabled(save.preferences.typing_mode.is_active());
 
         Ok(Self {
@@ -108,6 +125,7 @@ impl AppState {
             duo_overlay: None,
             duo_typing: None,
             companion: None,
+            quick_menu: None,
             tray: None,
             pet_config,
             reminders: ReminderRuntime {
@@ -116,11 +134,15 @@ impl AppState {
                 water_elapsed_secs: 0,
                 passive_accum_secs: 0,
             },
+            can_persist_profile,
             last_tietie_epoch_ms: 0,
         })
     }
 
     pub fn save_profile(&self) {
+        if !self.can_persist_profile {
+            return;
+        }
         if let Err(err) = self.store.save(&self.save) {
             log::warn!("failed to persist tietie profile: {err}");
         }
@@ -146,7 +168,8 @@ pub fn start_background_ticker(cx: &mut App) {
 }
 
 fn tick_background_second(cx: &mut App) {
-    let mut should_refresh_ui = false;
+    let mut should_refresh_panels = false;
+    let mut should_refresh_tray = false;
     let mut pomodoro_completed_mins: Option<u32> = None;
     let mut trigger_water_reminder = false;
     let mut run_minute_growth = false;
@@ -156,7 +179,7 @@ fn tick_background_second(cx: &mut App) {
         if state.reminders.pomodoro_running {
             if state.reminders.pomodoro_remaining_secs > 1 {
                 state.reminders.pomodoro_remaining_secs -= 1;
-                should_refresh_ui = true;
+                should_refresh_panels = true;
             } else {
                 let mins = state.save.preferences.pomodoro_mins.max(1);
                 state.reminders.pomodoro_running = false;
@@ -164,7 +187,8 @@ fn tick_background_second(cx: &mut App) {
                 state.save.growth.record_pomodoro_complete(mins);
                 state.save_profile();
                 pomodoro_completed_mins = Some(mins);
-                should_refresh_ui = true;
+                should_refresh_panels = true;
+                should_refresh_tray = true;
             }
         }
 
@@ -206,13 +230,13 @@ fn tick_background_second(cx: &mut App) {
                 .tick_one_minute(any_sleeping, focus_running);
             state.save_profile();
         }
-        should_refresh_ui = true;
+        should_refresh_panels = true;
     }
 
     if let Some(mins) = pomodoro_completed_mins {
         notify_bears_reminder(
-            format!("{mins} 分钟专注达成！起身伸个懒腰吧♡"),
-            format!("{mins} 分钟专注完成 ✓ 休息 5 分钟"),
+            format!("{mins} 分钟专注达成！起身伸个懒腰吧~"),
+            format!("{mins} 分钟专注完成，休息 5 分钟"),
             cx,
         );
     } else if trigger_water_reminder {
@@ -223,8 +247,10 @@ fn tick_background_second(cx: &mut App) {
         );
     }
 
-    if should_refresh_ui {
+    if should_refresh_tray {
         refresh_companion_and_tray(cx);
+    } else if should_refresh_panels {
+        refresh_panels(cx);
     }
 }
 
@@ -372,22 +398,32 @@ pub fn sync_overlay_windows(cx: &mut App) {
     refresh_companion_and_tray(cx);
 }
 
-/// 切换键盘同步打字模式（关闭 / 单熊独立键盘 / 双熊共用键盘）。
+/// 切换键盘同步打字模式（关闭 / 单熊独立键盘 / 双熊共用键盘），并与角色显示模式保持一致。
 pub fn set_typing_mode(mode: TypingMode, cx: &mut App) {
+    let mut need_sync_overlays = false;
     {
         let state = cx.global_mut::<AppState>();
-        if state.save.preferences.typing_mode == mode {
+        let want_dual = mode == TypingMode::DuoShared && state.save.preferences.display_mode != DisplayMode::Dual;
+        if state.save.preferences.typing_mode == mode && !want_dual {
             return;
         }
         state.save.preferences.typing_mode = mode;
+        if mode == TypingMode::DuoShared {
+            state.save.preferences.display_mode = DisplayMode::Dual;
+            need_sync_overlays = true;
+        }
         state.raw_keyboard.set_enabled(mode.is_active());
         state.save_profile();
     }
-    sync_typing_mode_windows(cx);
-    refresh_companion_and_tray(cx);
+    if need_sync_overlays {
+        sync_overlay_windows(cx);
+    } else {
+        sync_typing_mode_windows(cx);
+        refresh_companion_and_tray(cx);
+    }
 }
 
-/// 将所有浮窗与当前 `TypingMode` 对齐。
+/// 将所有浮窗与当前 `TypingMode` 对齐（双熊共用模式先建新窗成功后再隐藏单熊，避免开窗失败全部消失）。
 pub fn sync_typing_mode_windows(cx: &mut App) {
     let mode = cx.global::<AppState>().save.preferences.typing_mode;
     cx.global::<AppState>()
@@ -431,25 +467,43 @@ pub fn sync_typing_mode_windows(cx: &mut App) {
             }
         }
         TypingMode::DuoShared => {
-            // 隐藏单熊浮窗，启用双熊共用键盘窗
-            for (window, native) in overlay_slots {
-                let _ = window.update(cx, |view, window, cx| {
-                    view.set_typing_solo(false, window, cx);
-                    view.set_paused_for_duo(true, cx);
-                });
-                if let Some(handle) = native {
-                    platform::set_window_visible(handle, false);
-                }
-            }
+            // 先确保双熊共用键盘窗创建成功，再隐藏单熊浮窗
+            let duo_ready = if cx.global::<AppState>().duo_typing.is_some() {
+                true
+            } else {
+                open_duo_typing_window(cx)
+            };
 
-            if cx.global::<AppState>().duo_typing.is_none() {
-                open_duo_typing_window(cx);
+            if duo_ready {
+                for (window, native) in overlay_slots {
+                    let _ = window.update(cx, |view, window, cx| {
+                        view.set_typing_solo(false, window, cx);
+                        view.set_paused_for_duo(true, cx);
+                    });
+                    if let Some(handle) = native {
+                        platform::set_window_visible(handle, false);
+                    }
+                }
+            } else {
+                // 开窗失败时回退到单熊键盘，防止桌宠完全不可见
+                let state = cx.global_mut::<AppState>();
+                state.save.preferences.typing_mode = TypingMode::Solo;
+                state.save_profile();
+                for (window, native) in overlay_slots {
+                    let _ = window.update(cx, |view, window, cx| {
+                        view.set_paused_for_duo(false, cx);
+                        view.set_typing_solo(true, window, cx);
+                    });
+                    if let Some(handle) = native {
+                        platform::set_window_visible(handle, true);
+                    }
+                }
             }
         }
     }
 }
 
-fn open_duo_typing_window(cx: &mut App) {
+fn open_duo_typing_window(cx: &mut App) -> bool {
     let (scale, click_through, sprites, raw_keyboard) = {
         let app = cx.global::<AppState>();
         (
@@ -512,9 +566,11 @@ fn open_duo_typing_window(cx: &mut App) {
                 window: window_handle,
                 native_handle: native,
             });
+            true
         }
         Err(err) => {
             log::error!("failed to open duo typing overlay window: {err}");
+            false
         }
     }
 }
@@ -591,12 +647,7 @@ pub fn start_duo_scene(
 
     let (work_area, _) = platform::primary_work_area_logical();
     let (scale, click_through, sprites, mid_x, slots_to_hide) = {
-        let state = cx.global_mut::<AppState>();
-        state.last_tietie_epoch_ms = now_epoch_ms();
-        if record_growth {
-            state.save.growth.record_duo_scene(scene);
-            state.save_profile();
-        }
+        let state = cx.global::<AppState>();
         let default_mid = match (
             state.overlays.get(&BearKind::Yier),
             state.overlays.get(&BearKind::Bubu),
@@ -618,15 +669,6 @@ pub fn start_duo_scene(
             slots,
         )
     };
-
-    for (window, native) in slots_to_hide {
-        let _ = window.update(cx, |view, _, cx| {
-            view.set_paused_for_duo(true, cx);
-        });
-        if let Some(handle) = native {
-            platform::set_window_visible(handle, false);
-        }
-    }
 
     let duo_w = (268.0 * scale).round();
     let duo_h = (196.0 * scale).round();
@@ -651,6 +693,7 @@ pub fn start_duo_scene(
         ..Default::default()
     };
 
+    // 先建合体演出窗，确认成功后再隐藏单熊与结算成长，防止开窗失败时两只熊全部消失
     match cx.open_window(options, move |window, cx| {
         let native = platform::extract_native_handle(window);
         if let Some(handle) = native {
@@ -666,17 +709,32 @@ pub fn start_duo_scene(
                 .read_with(cx, |view, _| view.native_handle())
                 .ok()
                 .flatten();
-            cx.global_mut::<AppState>().duo_overlay = Some(DuoSlot {
-                window: window_handle,
-                native_handle: native,
-                scene,
-                anchor_center_x: duo_x + duo_w * 0.5,
-                work_area,
-            });
+            {
+                let state = cx.global_mut::<AppState>();
+                state.last_tietie_epoch_ms = now_epoch_ms();
+                if record_growth {
+                    state.save.growth.record_duo_scene(scene);
+                    state.save_profile();
+                }
+                state.duo_overlay = Some(DuoSlot {
+                    window: window_handle,
+                    native_handle: native,
+                    scene,
+                    anchor_center_x: duo_x + duo_w * 0.5,
+                    work_area,
+                });
+            }
+            for (window, native_slot) in slots_to_hide {
+                let _ = window.update(cx, |view, _, cx| {
+                    view.set_paused_for_duo(true, cx);
+                });
+                if let Some(handle) = native_slot {
+                    platform::set_window_visible(handle, false);
+                }
+            }
         }
         Err(err) => {
             log::error!("failed to open duo overlay window: {err}");
-            finish_duo_scene(cx);
         }
     }
 
@@ -716,8 +774,8 @@ pub fn finish_duo_scene(cx: &mut App) {
 
     for (kind, window) in entries {
         let (target_x, msg) = match (kind, duo.scene) {
-            (BearKind::Yier, DuoSceneKind::Hug) => (yier_x, "贴贴完好开心♡"),
-            (BearKind::Bubu, DuoSceneKind::Hug) => (bubu_x, "充满贴贴能量 ✓"),
+            (BearKind::Yier, DuoSceneKind::Hug) => (yier_x, "贴贴完好开心~"),
+            (BearKind::Bubu, DuoSceneKind::Hug) => (bubu_x, "充满贴贴能量！"),
             (BearKind::Yier, DuoSceneKind::SnackShare) => (yier_x, "草莓蛋糕超满足！"),
             (BearKind::Bubu, DuoSceneKind::SnackShare) => (bubu_x, "下次再一起吃甜点~"),
         };
@@ -806,17 +864,36 @@ pub fn set_patrol_enabled(enabled: bool, cx: &mut App) {
     refresh_companion_and_tray(cx);
 }
 
-/// 切换单/双熊显示模式。
+/// 切换单/双熊显示模式（若当前为双熊共用键盘且切到单角色，自动同步切为单熊键盘）。
 pub fn set_display_mode(mode: DisplayMode, cx: &mut App) {
     {
         let state = cx.global_mut::<AppState>();
-        if state.save.preferences.display_mode == mode {
+        let need_downgrade_typing =
+            mode != DisplayMode::Dual && state.save.preferences.typing_mode == TypingMode::DuoShared;
+        if state.save.preferences.display_mode == mode && !need_downgrade_typing {
             return;
         }
         state.save.preferences.display_mode = mode;
+        if need_downgrade_typing {
+            state.save.preferences.typing_mode = TypingMode::Solo;
+        }
         state.save_profile();
     }
     sync_overlay_windows(cx);
+}
+
+/// 按步进切换预设缩放档位（供 Ctrl + 滚轮免面板直接缩放使用）。
+pub fn step_pet_scale(delta_steps: i32, cx: &mut App) {
+    const STEPS: [f32; 4] = [0.75, 1.0, 1.25, 1.5];
+    let current = cx.global::<AppState>().save.preferences.scale;
+    let cur_idx = STEPS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - current).abs().total_cmp(&(**b - current).abs()))
+        .map(|(i, _)| i as i32)
+        .unwrap_or(1);
+    let next_idx = (cur_idx + delta_steps).clamp(0, (STEPS.len() - 1) as i32) as usize;
+    set_pet_scale(STEPS[next_idx], cx);
 }
 
 /// 实时调整桌宠缩放比例（75% / 100% / 125% / 150%）。
@@ -877,6 +954,20 @@ pub fn set_water_reminder_mins(mins: u32, cx: &mut App) {
     refresh_companion_and_tray(cx);
 }
 
+/// 调整连续打字触发微汗的时长（0 表示关闭；常用档位 15 / 30 / 60 秒）。
+pub fn set_typing_sweat_secs(secs: u32, cx: &mut App) {
+    {
+        let state = cx.global_mut::<AppState>();
+        if state.save.preferences.typing_sweat_secs == secs {
+            return;
+        }
+        state.save.preferences.typing_sweat_secs = secs;
+        state.raw_keyboard.set_sweat_threshold_secs(secs);
+        state.save_profile();
+    }
+    refresh_companion_and_tray(cx);
+}
+
 pub fn toggle_pomodoro(cx: &mut App) {
     let (now_running, mins) = {
         let state = cx.global_mut::<AppState>();
@@ -894,7 +985,7 @@ pub fn toggle_pomodoro(cx: &mut App) {
     if now_running {
         notify_bears_reminder(
             format!("{mins} 分钟专注开始，一二安静陪你~"),
-            format!("{mins} 分钟专注计时启动 ✓"),
+            format!("{mins} 分钟专注计时启动！"),
             cx,
         );
     } else {
@@ -989,7 +1080,7 @@ pub fn feed_snack_kind(snack: SnackKind, cx: &mut App) {
     {
         let _ = duo_typing.update(cx, |view, _, cx| {
             view.show_bubble(
-                format!("边敲键盘边吃{}♡", snack.label()),
+                format!("边敲键盘边吃{}~", snack.label()),
                 2.8,
                 cx,
             );
@@ -1027,7 +1118,7 @@ pub fn trigger_duo_hug(cx: &mut App) {
 pub fn pat_visible_bears(cx: &mut App) {
     if let Some(duo_typing) = cx.global::<AppState>().duo_typing.as_ref().map(|d| d.window) {
         let _ = duo_typing.update(cx, |view, _, cx| {
-            view.show_bubble("双熊码字能量 +100%♡", 2.2, cx);
+            view.show_bubble("双熊码字能量 +100%！", 2.2, cx);
         });
         record_pat(cx);
         return;
@@ -1047,8 +1138,85 @@ pub fn pat_visible_bears(cx: &mut App) {
     record_pat(cx);
 }
 
-/// 打开或激活伴生面板窗口（468×726 自定义暖奶油无割裂标题栏）。
+/// 在光标附近弹出极简悬浮微菜单（右键桌宠触发，免打开主伴生面板即可直达全部核心功能）。
+pub fn open_quick_menu_at_cursor(cx: &mut App) {
+    close_quick_menu(cx);
+
+    let (work_area, dpi, cursor_x, cursor_y) = if let Some(pt) = platform::cursor_pos_physical() {
+        let (area, scale) = platform::work_area_for_point_physical(pt);
+        let s = scale.max(0.5);
+        (area, s, pt.x as f32 / s, pt.y as f32 / s)
+    } else {
+        let (area, scale) = platform::primary_work_area_logical();
+        (
+            area,
+            scale.max(0.5),
+            area.left + area.width * 0.5,
+            area.top + area.height * 0.5,
+        )
+    };
+
+    let min_x = work_area.left + 4.0;
+    let max_x = (work_area.right() - QUICK_MENU_W - 4.0).max(min_x);
+    let min_y = work_area.top + 4.0;
+    let max_y = (work_area.bottom() - QUICK_MENU_H - 4.0).max(min_y);
+
+    // 优先贴在光标右侧；若右侧空间不足则翻到光标左侧
+    let preferred_x = if cursor_x + 8.0 + QUICK_MENU_W <= work_area.right() - 4.0 {
+        cursor_x + 8.0
+    } else {
+        cursor_x - QUICK_MENU_W - 8.0
+    };
+    let menu_x = preferred_x.clamp(min_x, max_x).round();
+    let menu_y = (cursor_y - QUICK_MENU_H * 0.5).clamp(min_y, max_y).round();
+
+    let bounds = Bounds::new(
+        point(px(menu_x), px(menu_y)),
+        size(px(QUICK_MENU_W), px(QUICK_MENU_H)),
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        #[cfg(target_os = "windows")]
+        windows_window_background: WindowsWindowBackground::Transparent,
+        ..Default::default()
+    };
+
+    match cx.open_window(options, move |window, cx| {
+        if let Some(handle) = platform::extract_native_handle(window) {
+            platform::configure_quick_menu_window(handle);
+            platform::move_window_logical(handle, menu_x, menu_y, dpi, true);
+        }
+        window.activate();
+        cx.new(|cx| QuickMenuView::new(window, cx))
+    }) {
+        Ok(handle) => {
+            cx.global_mut::<AppState>().quick_menu = Some(handle);
+        }
+        Err(err) => {
+            log::error!("failed to open quick menu window: {err}");
+        }
+    }
+}
+
+pub fn close_quick_menu(cx: &mut App) {
+    if let Some(handle) = cx.global_mut::<AppState>().quick_menu.take() {
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+}
+
+/// 打开或激活伴生面板窗口（420×612 极简暖奶油面板）。
 pub fn open_or_focus_companion(cx: &mut App) {
+    close_quick_menu(cx);
+
     if let Some(existing) = cx.global::<AppState>().companion {
         let activated = existing
             .update(cx, |_, window, cx| {
@@ -1062,7 +1230,7 @@ pub fn open_or_focus_companion(cx: &mut App) {
         cx.global_mut::<AppState>().companion = None;
     }
 
-    let bounds = Bounds::centered(None, size(px(468.0), px(726.0)), cx);
+    let bounds = Bounds::centered(None, size(px(420.0), px(644.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -1167,19 +1335,31 @@ pub fn record_pat(cx: &mut App) {
     refresh_companion_and_tray(cx);
 }
 
-pub fn refresh_companion_and_tray(cx: &mut App) {
+/// 仅刷新已打开的伴生面板与微菜单（用于 1Hz 番茄钟倒计时，避免每秒重建系统托盘）。
+pub fn refresh_panels(cx: &mut App) {
     if let Some(companion) = cx.global::<AppState>().companion {
         let alive = companion.update(cx, |_, _, cx| cx.notify()).is_ok();
         if !alive {
             cx.global_mut::<AppState>().companion = None;
         }
     }
+    if let Some(quick_menu) = cx.global::<AppState>().quick_menu {
+        let alive = quick_menu.update(cx, |_, _, cx| cx.notify()).is_ok();
+        if !alive {
+            cx.global_mut::<AppState>().quick_menu = None;
+        }
+    }
+}
+
+pub fn refresh_companion_and_tray(cx: &mut App) {
+    refresh_panels(cx);
     if let Some(tray) = cx.global::<AppState>().tray.clone() {
         let _ = tray.refresh_menu(cx);
     }
 }
 
 pub fn quit_app(cx: &mut App) {
+    close_quick_menu(cx);
     cx.global::<AppState>().raw_keyboard.set_enabled(false);
     cx.global::<AppState>().save_profile();
     if let Some(tray) = cx.global::<AppState>().tray.clone() {

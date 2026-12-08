@@ -19,7 +19,6 @@ pub struct CachedClip {
     pub looping: bool,
     pub frames_right: Vec<Arc<RenderImage>>,
     pub frames_left: Vec<Arc<RenderImage>>,
-    pub from_disk: bool,
 }
 
 impl CachedClip {
@@ -115,10 +114,6 @@ impl SpriteCache {
     pub fn app_icon(&self) -> Option<Arc<RenderImage>> {
         self.app_icon.clone()
     }
-
-    pub fn using_disk_sprites(&self, kind: BearKind) -> bool {
-        self.clip(kind, "idle").from_disk
-    }
 }
 
 fn convert_loaded_clip(loaded: tietie_assets::LoadedClip) -> CachedClip {
@@ -137,7 +132,6 @@ fn convert_loaded_clip(loaded: tietie_assets::LoadedClip) -> CachedClip {
         looping: loaded.looping,
         frames_right,
         frames_left,
-        from_disk: loaded.from_disk,
     }
 }
 

@@ -333,7 +333,7 @@ pub fn ambient_line(
             "戳戳我有惊喜哦~",
         ],
         (BearKind::Yier, PersonalityKind::Clingy) => [
-            "想和布布贴贴♡",
+            "想和布布贴贴~",
             "别只看屏幕啦，看看一二嘛",
             "拉住衣角不松手~",
         ],
@@ -345,7 +345,7 @@ pub fn ambient_line(
         (BearKind::Bubu, PersonalityKind::Focused) => [
             "一步一步来，布布陪你推进",
             "保持节奏，记得偶尔抬头眨眼",
-            "专注状态很稳 ✓",
+            "专注状态很稳！",
         ],
         (BearKind::Bubu, PersonalityKind::Chatty) => [
             "一二又跑去哪边玩啦？",

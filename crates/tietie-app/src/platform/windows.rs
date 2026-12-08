@@ -4,15 +4,18 @@
 //! - 任务栏感知的工作区读取（`GetMonitorInfoW::rcWork`）与高 DPI 换算；
 //! - 无焦点抢占的平滑窗口移动（`SetWindowPos` + `SWP_NOACTIVATE`）。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{size_of, transmute};
+use std::sync::{Mutex, OnceLock};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tietie_core::WorkArea;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWA_BORDER_COLOR,
-    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -21,13 +24,20 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CallWindowProcW, CreateIcon, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic,
+    IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_SETICON, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
+use windows::core::BOOL;
 
-use super::{NativeWindowHandle, PhysicalPoint};
+use super::{
+    DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint, PhysicalRect,
+};
 
 const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
 /// 伴生面板 Win11 1px 边框色（COLORREF = 0x00BBGGRR，对应暖焦糖描边 `#DDC6B4`）。
@@ -46,41 +56,82 @@ pub fn extract_native_handle(window: &gpui::Window) -> Option<NativeWindowHandle
     }
 }
 
-/// 强化 Win11 桌宠浮窗样式：隐藏任务栏图标、强制置顶、关闭 DWM 边框/圆角阴影。
+fn overlay_wndproc_map() -> &'static Mutex<HashMap<isize, isize>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe extern "system" fn non_activating_overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // 桌宠浮窗拦截 WM_MOUSEACTIVATE 返回 MA_NOACTIVATE：左键摸头与拖拽不抢占编辑器/浏览器键盘焦点
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+
+    let key = hwnd.0 as isize;
+    let orig = if msg == WM_NCDESTROY {
+        overlay_wndproc_map()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&key))
+    } else {
+        overlay_wndproc_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied())
+    };
+
+    if let Some(orig_ptr) = orig
+        && orig_ptr != 0
+    {
+        if msg == WM_NCDESTROY {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig_ptr);
+            }
+        }
+        let orig_proc: WNDPROC = unsafe { transmute(orig_ptr) };
+        return unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) };
+    }
+
+    LRESULT(0)
+}
+
+unsafe fn install_non_activating_subclass(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let Ok(mut map) = overlay_wndproc_map().lock() else {
+        return;
+    };
+    if map.contains_key(&key) {
+        return;
+    }
+    let hook_ptr = non_activating_overlay_wndproc as *const () as isize;
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_ptr) };
+    if prev != 0 && prev != hook_ptr {
+        map.insert(key, prev);
+    }
+}
+
+/// 强化 Win11 桌宠浮窗样式：隐藏任务栏图标、强制置顶、不抢占焦点、关闭 DWM 边框/圆角阴影。
 pub fn configure_overlay_window(handle: NativeWindowHandle) {
     let hwnd = to_hwnd(handle);
     unsafe {
-        // 1. 确保包含 WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        // 1. 确保包含 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let desired = ex_style | (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+        let desired =
+            ex_style | (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) as isize;
         if desired != ex_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
         }
 
-        // 2. 禁用 Win11 默认圆角裁剪与 1px 浅灰边框，避免透明浮窗周围出现框线
-        let corner = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const c_void,
-            size_of::<u32>() as u32,
-        );
+        // 2. 安装无焦点抢占子类，确保点击/拖拽桌宠不会打断当前应用输入
+        install_non_activating_subclass(hwnd);
 
-        let border_none = DWM_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_none as *const _ as *const c_void,
-            size_of::<u32>() as u32,
-        );
-
-        let nc_policy = DWMNCRP_DISABLED;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            &nc_policy as *const _ as *const c_void,
-            size_of::<u32>() as u32,
-        );
+        // 3. 禁用 Win11 默认圆角裁剪与 1px 浅灰边框，避免透明浮窗周围出现框线
+        disable_dwm_frame(hwnd);
 
         let _ = SetWindowPos(
             hwnd,
@@ -92,6 +143,63 @@ pub fn configure_overlay_window(handle: NativeWindowHandle) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+}
+
+/// 配置右键快捷微菜单浮窗：无任务栏图标、置顶、无系统边框，但允许正常激活以支持失焦自动关闭。
+pub fn configure_quick_menu_window(handle: NativeWindowHandle) {
+    let hwnd = to_hwnd(handle);
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = (ex_style | (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize)
+            & !(WS_EX_NOACTIVATE.0 as isize);
+        if desired != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        }
+
+        disable_dwm_frame(hwnd);
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+unsafe fn disable_dwm_frame(hwnd: HWND) {
+    let corner = DWMWCP_DONOTROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            size_of::<u32>() as u32,
+        )
+    };
+
+    let border_none = DWM_COLOR_NONE;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_none as *const _ as *const c_void,
+            size_of::<u32>() as u32,
+        )
+    };
+
+    let nc_policy = DWMNCRP_DISABLED;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &nc_policy as *const _ as *const c_void,
+            size_of::<u32>() as u32,
+        )
+    };
 }
 
 /// 美化伴生面板 Win11 原生外壳：启用平滑圆角、将系统 1px 边线染成暖奶油色，
@@ -282,6 +390,30 @@ pub fn work_area_for_window(handle: NativeWindowHandle) -> (WorkArea, f32) {
     }
 }
 
+/// 读取指定物理坐标点所在显示器的逻辑工作区与 DPI 缩放比（多屏右键微菜单定位）。
+pub fn work_area_for_point_physical(pt: PhysicalPoint) -> (WorkArea, f32) {
+    unsafe {
+        let hmonitor = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmonitor, &mut info).as_bool() {
+            return primary_work_area_logical();
+        }
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let scale = if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            dpi_x as f32 / USER_DEFAULT_DPI
+        } else {
+            1.0
+        };
+        (rect_to_work_area(info.rcWork, scale), scale)
+    }
+}
+
 fn rect_to_work_area(rect: windows::Win32::Foundation::RECT, scale: f32) -> WorkArea {
     let s = scale.max(0.5);
     WorkArea {
@@ -302,4 +434,369 @@ pub fn cursor_pos_physical() -> Option<PhysicalPoint> {
 
 pub fn is_left_mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+const MIN_DOCK_HOST_WIDTH_PX: i32 = 120;
+const MIN_DOCK_HOST_HEIGHT_PX: i32 = 60;
+
+fn dwm_extended_frame_bounds(hwnd: HWND) -> Option<PhysicalRect> {
+    let mut rect = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if !ok || rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    Some(PhysicalRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    })
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked != 0
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn is_ignored_shell_or_popup_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class_name.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Xaml_WindowedPopupClass"
+            | "PopupHost"
+            | "#32768"
+            | "tooltips_class32"
+    )
+}
+
+fn rect_contains_point(rect: PhysicalRect, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn monitor_metrics_for_point(pt: POINT) -> Option<(RECT, RECT, WorkArea, f32)> {
+    unsafe {
+        let hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmonitor, &mut info).as_bool() {
+            return None;
+        }
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let scale = if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            dpi_x as f32 / USER_DEFAULT_DPI
+        } else {
+            1.0
+        };
+        let work = rect_to_work_area(info.rcWork, scale);
+        Some((info.rcMonitor, info.rcWork, work, scale))
+    }
+}
+
+fn is_monitor_covered_by_fullscreen_foreground(
+    rc_monitor: RECT,
+    host_hwnd: HWND,
+    self_pid: u32,
+) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null()
+            || fg == host_hwnd
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || is_window_cloaked(fg)
+        {
+            return false;
+        }
+        if window_pid(fg) == self_pid || is_ignored_shell_or_popup_class(fg) {
+            return false;
+        }
+        // 带标准标题栏（WS_CAPTION）的最大化窗口（如自动隐藏任务栏时的 Chrome/VS Code）不视为独占全屏
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) == WS_CAPTION.0 {
+            return false;
+        }
+        let Some(fg_rect) = dwm_extended_frame_bounds(fg) else {
+            return false;
+        };
+        fg_rect.left <= rc_monitor.left + 2
+            && fg_rect.top <= rc_monitor.top + 2
+            && fg_rect.right >= rc_monitor.right - 2
+            && fg_rect.bottom >= rc_monitor.bottom - 2
+    }
+}
+
+/// 仅将真正不透明的普通顶层应用窗口视作可挂载候选与遮挡体，
+/// 彻底过滤 Win11 常见的隐形 ToolWindow / NoActivate / 透明 Layered / Shell 覆盖层。
+unsafe fn is_real_opaque_app_window(hwnd: HWND, self_pid: u32, rect: PhysicalRect) -> bool {
+    if window_pid(hwnd) == self_pid || is_ignored_shell_or_popup_class(hwnd) {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if (style & WS_CHILD.0) != 0 {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0)) != 0 {
+        return false;
+    }
+    if rect.width() < MIN_DOCK_HOST_WIDTH_PX || rect.height() < MIN_DOCK_HOST_HEIGHT_PX {
+        return false;
+    }
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+            .is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha < 200
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 某顶层窗口在 Z 序上是否可以遮挡其下方窗口的顶边。
+fn visible_occluder_rect(hwnd: HWND, self_pid: u32) -> Option<PhysicalRect> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
+            return None;
+        }
+        let rect = dwm_extended_frame_bounds(hwnd)?;
+        if !is_real_opaque_app_window(hwnd, self_pid, rect) {
+            return None;
+        }
+        Some(rect)
+    }
+}
+
+struct DockSearchContext {
+    self_pid: u32,
+    foot_x: i32,
+    foot_y: i32,
+    cursor_x: i32,
+    cursor_y: i32,
+    snap_above_logical: f32,
+    snap_below_logical: f32,
+    occluders: Vec<PhysicalRect>,
+    found: Option<DockedWindowTarget>,
+}
+
+unsafe extern "system" fn enum_dock_candidates(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut DockSearchContext) };
+    if ctx.found.is_some() {
+        return BOOL(0);
+    }
+
+    let pid = window_pid(hwnd);
+    if pid == 0 || pid == ctx.self_pid {
+        return BOOL(1);
+    }
+
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
+            return BOOL(1);
+        }
+
+        let Some(rect) = dwm_extended_frame_bounds(hwnd) else {
+            return BOOL(1);
+        };
+
+        if !is_real_opaque_app_window(hwnd, ctx.self_pid, rect) {
+            return BOOL(1);
+        }
+
+        let sample_x = ctx.cursor_x.clamp(rect.left + 8, rect.right - 8);
+        if let Some((_rc_mon, _rc_work, work_area, dpi_scale)) =
+            monitor_metrics_for_point(POINT { x: sample_x, y: rect.top })
+        {
+            let snap_above = (ctx.snap_above_logical * dpi_scale).round() as i32;
+            let snap_below = (ctx.snap_below_logical * dpi_scale).round() as i32;
+            let cursor_above = (32.0 * dpi_scale).round() as i32;
+            let cursor_below = (56.0 * dpi_scale).round() as i32;
+            let edge_slack = (10.0 * dpi_scale).round() as i32;
+
+            // 两种自然拖放姿势均可触发挂载：
+            // 1) 把小熊脚底/键盘底缘直接放到窗口顶边附近；
+            // 2) 拎着小熊把鼠标光标放到目标窗口顶边/标题栏带状区松手。
+            let foot_hit = ctx.foot_x >= rect.left - edge_slack
+                && ctx.foot_x <= rect.right + edge_slack
+                && ctx.foot_y >= rect.top - snap_above
+                && ctx.foot_y <= rect.top + snap_below;
+
+            let cursor_hit = ctx.cursor_x >= rect.left
+                && ctx.cursor_x <= rect.right
+                && ctx.cursor_y >= rect.top - cursor_above
+                && ctx.cursor_y <= rect.top + cursor_below;
+
+            if foot_hit || cursor_hit {
+                let probe_x = if cursor_hit {
+                    ctx.cursor_x.clamp(rect.left + 8, rect.right - 8)
+                } else {
+                    ctx.foot_x.clamp(rect.left + 8, rect.right - 8)
+                };
+                let probe_y = (rect.top + (10.0 * dpi_scale).round() as i32).min(rect.bottom - 1);
+                let occluded = ctx
+                    .occluders
+                    .iter()
+                    .any(|occ| rect_contains_point(*occ, probe_x, probe_y));
+                if !occluded {
+                    ctx.found = Some(DockedWindowTarget {
+                        hwnd: NativeWindowHandle(hwnd.0 as isize),
+                        pid,
+                        rect,
+                        work_area,
+                        dpi_scale,
+                    });
+                    return BOOL(0);
+                }
+            }
+        }
+
+        ctx.occluders.push(rect);
+    }
+
+    BOOL(1)
+}
+
+pub fn find_dock_target_physical(
+    foot_x_phys: i32,
+    foot_y_phys: i32,
+    cursor_x_phys: i32,
+    cursor_y_phys: i32,
+    snap_above_logical: f32,
+    snap_below_logical: f32,
+) -> Option<DockedWindowTarget> {
+    let mut ctx = DockSearchContext {
+        self_pid: std::process::id(),
+        foot_x: foot_x_phys,
+        foot_y: foot_y_phys,
+        cursor_x: cursor_x_phys,
+        cursor_y: cursor_y_phys,
+        snap_above_logical,
+        snap_below_logical,
+        occluders: Vec::with_capacity(24),
+        found: None,
+    };
+
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_dock_candidates),
+            LPARAM(&mut ctx as *mut DockSearchContext as isize),
+        );
+    }
+
+    ctx.found
+}
+
+pub fn poll_docked_window(
+    target: DockedWindowTarget,
+    sample_x_phys: i32,
+) -> DockedWindowStatus {
+    let hwnd = to_hwnd(target.hwnd);
+    let self_pid = std::process::id();
+
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || window_pid(hwnd) != target.pid
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return DockedWindowStatus::Detached;
+        }
+
+        if is_window_cloaked(hwnd) {
+            return DockedWindowStatus::Occluded;
+        }
+
+        let Some(rect) = dwm_extended_frame_bounds(hwnd) else {
+            return DockedWindowStatus::Detached;
+        };
+        if rect.width() < MIN_DOCK_HOST_WIDTH_PX || rect.height() < MIN_DOCK_HOST_HEIGHT_PX {
+            return DockedWindowStatus::Detached;
+        }
+
+        let clamped_x = sample_x_phys.clamp(rect.left + 8, rect.right - 8);
+        let Some((rc_mon, _rc_work, work_area, dpi_scale)) =
+            monitor_metrics_for_point(POINT { x: clamped_x, y: rect.top })
+        else {
+            return DockedWindowStatus::Detached;
+        };
+
+        // 同屏被其他独占全屏应用（游戏 / 浏览器 F11 / 全屏视频）覆盖时暂隐，退出后恢复
+        if is_monitor_covered_by_fullscreen_foreground(rc_mon, hwnd, self_pid) {
+            return DockedWindowStatus::Occluded;
+        }
+
+        // 仅沿 GW_HWNDPREV 向上检查 Z 序高于宿主的真实应用窗口，判断顶边落脚点是否被遮挡
+        let probe_y = (rect.top + (10.0 * dpi_scale).round() as i32).min(rect.bottom - 1);
+        let mut upper = GetWindow(hwnd, GW_HWNDPREV).ok();
+        let mut guard = 0usize;
+        while let Some(u) = upper
+            && !u.0.is_null()
+            && guard < 128
+        {
+            guard += 1;
+            if let Some(occ_rect) = visible_occluder_rect(u, self_pid)
+                && rect_contains_point(occ_rect, clamped_x, probe_y)
+            {
+                return DockedWindowStatus::Occluded;
+            }
+            upper = GetWindow(u, GW_HWNDPREV).ok();
+        }
+
+        DockedWindowStatus::Visible {
+            rect,
+            work_area,
+            dpi_scale,
+        }
+    }
 }

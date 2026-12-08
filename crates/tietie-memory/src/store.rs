@@ -53,8 +53,16 @@ impl ProfileStore for JsonProfileStore {
             })?;
         }
         let json = serde_json::to_string_pretty(state)?;
-        fs::write(&self.path, json)
-            .with_context(|| format!("failed to write profile at {}", self.path.display()))?;
+        let tmp_path = self.path.with_extension("json.tmp");
+        fs::write(&tmp_path, json)
+            .with_context(|| format!("failed to write temp profile at {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &self.path).with_context(|| {
+            format!(
+                "failed to replace profile at {} from {}",
+                self.path.display(),
+                tmp_path.display()
+            )
+        })?;
         Ok(())
     }
 }
@@ -75,6 +83,18 @@ mod tests {
 
         let loaded = store.load().expect("load should succeed");
         assert_eq!(loaded, state);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_profile_returns_error_instead_of_silently_resetting() {
+        let path = std::env::temp_dir().join("tietie-pet-test-corrupt-profile.json");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "{ invalid json").expect("write corrupt fixture");
+
+        let store = JsonProfileStore::new(&path);
+        assert!(store.load().is_err());
 
         let _ = fs::remove_file(&path);
     }

@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
+    Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb,
 };
 use tietie_assets::FramePlayer;
 use tietie_core::{DuoSceneKind, Facing};
@@ -88,8 +88,8 @@ impl DuoOverlayView {
             return;
         }
         self.bubble = match self.scene {
-            DuoSceneKind::Hug => "贴贴能量 +100%♡".to_string(),
-            DuoSceneKind::SnackShare => "甜甜草莓双倍治愈♡".to_string(),
+            DuoSceneKind::Hug => "贴贴能量 +100%！".to_string(),
+            DuoSceneKind::SnackShare => "甜甜草莓双倍治愈~".to_string(),
         };
         cx.defer(state::record_pat);
         cx.notify();
@@ -104,7 +104,7 @@ impl DuoOverlayView {
         if self.click_through {
             return;
         }
-        cx.defer(state::open_or_focus_companion);
+        cx.defer(state::open_quick_menu_at_cursor);
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -192,22 +192,5 @@ impl Render for DuoOverlayView {
                             .child(self.bubble.clone()),
                     ),
             )
-            .when(self.click_through, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom(px(6.0))
-                        .right(px(6.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(rgba(0x3C2922CC))
-                        .font_family("Microsoft YaHei UI")
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(rgb(0xFFFAF3))
-                        .child("穿透"),
-                )
-            })
     }
 }

@@ -5,6 +5,7 @@ mod duo_overlay;
 mod keyboard_ui;
 mod overlay;
 mod platform;
+mod quick_menu;
 mod sprites;
 mod state;
 mod tray;
@@ -78,10 +79,6 @@ fn main() {
             state::sync_overlay_windows(cx);
             state::start_background_ticker(cx);
 
-            println!("贴贴桌宠（Phase 1）已启动！");
-            println!("- 左键轻点小熊：摸头开心 / 连续戳生气");
-            println!("- 左键拖动小熊：拎起挣扎，拖到一起自动触发「双熊贴贴抱抱」合体演出");
-            println!("- 投喂草莓蛋糕：双熊同屏下触发「一起分草莓蛋糕」专属演出");
-            println!("- 右键小熊或左键托盘图标：打开暖奶油伴生面板（含番茄钟/喝水提醒/实时缩放）");
+            println!("贴贴桌宠已启动（右键小熊弹出快捷菜单，托盘可随时控制）");
         });
 }

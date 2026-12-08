@@ -24,6 +24,8 @@ impl RawKeyboardMonitor {
 
     pub fn set_enabled(&self, _enabled: bool) {}
 
+    pub fn set_sweat_threshold_secs(&self, _secs: u32) {}
+
     pub fn snapshot(&self) -> tietie_core::TypingSnapshot {
         tietie_core::TypingSnapshot::default()
     }
@@ -38,6 +40,50 @@ pub struct NativeWindowHandle(pub isize);
 pub struct PhysicalPoint {
     pub x: i32,
     pub y: i32,
+}
+
+/// 虚拟桌面物理像素矩形（保留多屏负坐标，用于 Win11 DWM 窗口顶边吸附与跟随）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PhysicalRect {
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+}
+
+/// 桌宠吸附挂载的目标宿主窗口快照。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockedWindowTarget {
+    pub hwnd: NativeWindowHandle,
+    pub pid: u32,
+    pub rect: PhysicalRect,
+    pub work_area: WorkArea,
+    pub dpi_scale: f32,
+}
+
+/// 轮询已挂载宿主窗口的状态结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DockedWindowStatus {
+    /// 宿主可见、顶边未被遮挡且未处于全屏覆盖，可正常跟随停靠。
+    Visible {
+        rect: PhysicalRect,
+        work_area: WorkArea,
+        dpi_scale: f32,
+    },
+    /// 宿主被其他窗口遮挡、切虚拟桌面（cloaked）或同屏有全屏应用，应暂隐等待恢复。
+    Occluded,
+    /// 宿主已关闭、最小化、句柄失效或顶边贴屏顶放不下桌宠，应脱附。
+    Detached,
 }
 
 #[cfg(target_os = "windows")]
@@ -57,6 +103,14 @@ pub fn configure_overlay_window(handle: NativeWindowHandle) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn configure_overlay_window(_handle: NativeWindowHandle) {}
+
+#[cfg(target_os = "windows")]
+pub fn configure_quick_menu_window(handle: NativeWindowHandle) {
+    imp::configure_quick_menu_window(handle);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn configure_quick_menu_window(_handle: NativeWindowHandle) {}
 
 #[cfg(target_os = "windows")]
 pub fn configure_companion_window(
@@ -168,6 +222,16 @@ pub fn work_area_for_window(_handle: NativeWindowHandle) -> (WorkArea, f32) {
 }
 
 #[cfg(target_os = "windows")]
+pub fn work_area_for_point_physical(pt: PhysicalPoint) -> (WorkArea, f32) {
+    imp::work_area_for_point_physical(pt)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn work_area_for_point_physical(_pt: PhysicalPoint) -> (WorkArea, f32) {
+    (WorkArea::default(), 1.0)
+}
+
+#[cfg(target_os = "windows")]
 pub fn cursor_pos_physical() -> Option<PhysicalPoint> {
     imp::cursor_pos_physical()
 }
@@ -185,4 +249,53 @@ pub fn is_left_mouse_down() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn is_left_mouse_down() -> bool {
     false
+}
+
+/// 在拖动松手时搜索可吸附的可见顶层窗口顶边（支持脚底或光标落于顶边/标题栏区域，自动过滤隐形辅助窗与被遮挡窗口）。
+#[cfg(target_os = "windows")]
+pub fn find_dock_target_physical(
+    foot_x_phys: i32,
+    foot_y_phys: i32,
+    cursor_x_phys: i32,
+    cursor_y_phys: i32,
+    snap_above_logical: f32,
+    snap_below_logical: f32,
+) -> Option<DockedWindowTarget> {
+    imp::find_dock_target_physical(
+        foot_x_phys,
+        foot_y_phys,
+        cursor_x_phys,
+        cursor_y_phys,
+        snap_above_logical,
+        snap_below_logical,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn find_dock_target_physical(
+    _foot_x_phys: i32,
+    _foot_y_phys: i32,
+    _cursor_x_phys: i32,
+    _cursor_y_phys: i32,
+    _snap_above_logical: f32,
+    _snap_below_logical: f32,
+) -> Option<DockedWindowTarget> {
+    None
+}
+
+/// 轮询已挂载宿主窗口的最新几何位置、Z 序遮挡与全屏状态。
+#[cfg(target_os = "windows")]
+pub fn poll_docked_window(
+    target: DockedWindowTarget,
+    sample_x_phys: i32,
+) -> DockedWindowStatus {
+    imp::poll_docked_window(target, sample_x_phys)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn poll_docked_window(
+    _target: DockedWindowTarget,
+    _sample_x_phys: i32,
+) -> DockedWindowStatus {
+    DockedWindowStatus::Detached
 }

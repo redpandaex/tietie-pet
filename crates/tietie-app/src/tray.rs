@@ -1,6 +1,6 @@
-//! Windows 11 原生系统托盘集成（基于 `gpui-tray` + GPUI Actions）。
+//! Windows 11 原生系统托盘集成（极简直达菜单，免打开主面板即可完成全部操作）。
 
-use gpui::{App, Menu, MenuItem, NoAction, actions};
+use gpui::{App, Menu, MenuItem, actions};
 use gpui_tray::{Icon, Tray};
 use tietie_assets::load_tray_icon_rgba;
 use tietie_core::{DisplayMode, SnackKind, TypingMode};
@@ -13,12 +13,18 @@ actions!(
         OpenCompanion,
         ToggleClickThrough,
         TogglePatrol,
+        ToggleMuted,
         ModeDual,
         ModeYierOnly,
         ModeBubuOnly,
         TypingOff,
         TypingSolo,
         TypingDuo,
+        Sweat15s,
+        Sweat30s,
+        Sweat60s,
+        SweatOff,
+        PatBears,
         FeedMilkTea,
         FeedStrawberryCake,
         FeedWatermelon,
@@ -43,12 +49,21 @@ pub fn install_tray(cx: &mut App) -> gpui_tray::Result<Tray> {
             let next = !cx.global::<AppState>().save.preferences.patrol_enabled;
             state::set_patrol_enabled(next, cx);
         })
+        .on_action(|_: &ToggleMuted, cx| {
+            let next = !cx.global::<AppState>().save.preferences.muted;
+            state::set_muted(next, cx);
+        })
         .on_action(|_: &ModeDual, cx| state::set_display_mode(DisplayMode::Dual, cx))
         .on_action(|_: &ModeYierOnly, cx| state::set_display_mode(DisplayMode::YierOnly, cx))
         .on_action(|_: &ModeBubuOnly, cx| state::set_display_mode(DisplayMode::BubuOnly, cx))
         .on_action(|_: &TypingOff, cx| state::set_typing_mode(TypingMode::Off, cx))
         .on_action(|_: &TypingSolo, cx| state::set_typing_mode(TypingMode::Solo, cx))
         .on_action(|_: &TypingDuo, cx| state::set_typing_mode(TypingMode::DuoShared, cx))
+        .on_action(|_: &Sweat15s, cx| state::set_typing_sweat_secs(15, cx))
+        .on_action(|_: &Sweat30s, cx| state::set_typing_sweat_secs(30, cx))
+        .on_action(|_: &Sweat60s, cx| state::set_typing_sweat_secs(60, cx))
+        .on_action(|_: &SweatOff, cx| state::set_typing_sweat_secs(0, cx))
+        .on_action(|_: &PatBears, cx| state::pat_visible_bears(cx))
         .on_action(|_: &FeedMilkTea, cx| state::feed_snack_kind(SnackKind::MilkTea, cx))
         .on_action(|_: &FeedStrawberryCake, cx| {
             state::feed_snack_kind(SnackKind::StrawberryCake, cx)
@@ -70,7 +85,7 @@ pub fn install_tray(cx: &mut App) -> gpui_tray::Result<Tray> {
     Tray::builder()
         .icon(icon)
         .title("贴贴桌宠")
-        .tooltip("贴贴桌宠 · 一二 & 布布（左键打开伴生面板，右键菜单）")
+        .tooltip("贴贴桌宠")
         .on_activate(OpenCompanion)
         .menu(build_menu)
         .build(cx)
@@ -79,47 +94,29 @@ pub fn install_tray(cx: &mut App) -> gpui_tray::Result<Tray> {
 fn build_menu(cx: &mut App) -> Vec<MenuItem> {
     let app = cx.global::<AppState>();
     let prefs = &app.save.preferences;
-    let bond = app.save.growth.bond_level();
     let mode = prefs.display_mode;
     let typing_mode = prefs.typing_mode;
+    let sweat_secs = prefs.typing_sweat_secs;
     let click_through = prefs.click_through;
     let patrol = prefs.patrol_enabled;
+    let muted = prefs.muted;
     let scale = prefs.scale;
     let pomodoro_running = app.reminders.pomodoro_running;
 
     vec![
-        MenuItem::action(
-            format!("贴贴桌宠 · 一二 & 布布（{}）", bond.title()),
-            NoAction,
-        )
-        .disabled(true),
-        MenuItem::separator(),
-        MenuItem::action("打开伴生面板", OpenCompanion),
-        MenuItem::action("双熊贴贴抱抱演出", TriggerDuoHug)
-            .disabled(mode != DisplayMode::Dual),
-        MenuItem::submenu(Menu::new("投喂小零食").items([
-            MenuItem::action("珍珠奶茶", FeedMilkTea),
-            MenuItem::action("草莓蛋糕（双熊合体）", FeedStrawberryCake),
-            MenuItem::action("冰镇西瓜", FeedWatermelon),
+        MenuItem::submenu(Menu::new("键盘同步").items([
+            MenuItem::action("关闭", TypingOff).checked(typing_mode == TypingMode::Off),
+            MenuItem::action("单熊键盘", TypingSolo).checked(typing_mode == TypingMode::Solo),
+            MenuItem::action("双熊共用", TypingDuo).checked(typing_mode == TypingMode::DuoShared),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("流汗时长").items([
+                MenuItem::action("15 秒", Sweat15s).checked(sweat_secs == 15),
+                MenuItem::action("30 秒", Sweat30s).checked(sweat_secs == 30),
+                MenuItem::action("60 秒", Sweat60s).checked(sweat_secs == 60),
+                MenuItem::action("关闭流汗", SweatOff).checked(sweat_secs == 0),
+            ])),
         ])),
-        MenuItem::action(
-            if pomodoro_running {
-                "暂停离线番茄钟"
-            } else {
-                "开始 25 分钟离线番茄钟"
-            },
-            TogglePomodoro,
-        ),
-        MenuItem::separator(),
-        MenuItem::action("防打扰鼠标穿透模式", ToggleClickThrough).checked(click_through),
-        MenuItem::action("沿屏幕底部自由漫步", TogglePatrol).checked(patrol),
-        MenuItem::submenu(Menu::new("键盘同步打字").items([
-            MenuItem::action("关闭键盘同步", TypingOff).checked(typing_mode == TypingMode::Off),
-            MenuItem::action("单熊独立键盘", TypingSolo).checked(typing_mode == TypingMode::Solo),
-            MenuItem::action("双熊共用键盘", TypingDuo)
-                .checked(typing_mode == TypingMode::DuoShared),
-        ])),
-        MenuItem::submenu(Menu::new("同屏角色模式").items([
+        MenuItem::submenu(Menu::new("显示角色").items([
             MenuItem::action(DisplayMode::Dual.label(), ModeDual)
                 .checked(mode == DisplayMode::Dual),
             MenuItem::action(DisplayMode::YierOnly.label(), ModeYierOnly)
@@ -127,14 +124,35 @@ fn build_menu(cx: &mut App) -> Vec<MenuItem> {
             MenuItem::action(DisplayMode::BubuOnly.label(), ModeBubuOnly)
                 .checked(mode == DisplayMode::BubuOnly),
         ])),
-        MenuItem::submenu(Menu::new("宠物缩放比例").items([
-            MenuItem::action("75%（小巧）", Scale75).checked((scale - 0.75).abs() < 0.05),
-            MenuItem::action("100%（默认）", Scale100).checked((scale - 1.0).abs() < 0.05),
-            MenuItem::action("125%（偏大）", Scale125).checked((scale - 1.25).abs() < 0.05),
-            MenuItem::action("150%（大号）", Scale150).checked((scale - 1.5).abs() < 0.05),
+        MenuItem::submenu(Menu::new("互动").items([
+            MenuItem::action("摸头", PatBears),
+            MenuItem::action("双熊抱抱", TriggerDuoHug).disabled(mode != DisplayMode::Dual),
+            MenuItem::separator(),
+            MenuItem::action("珍珠奶茶", FeedMilkTea),
+            MenuItem::action("草莓蛋糕", FeedStrawberryCake),
+            MenuItem::action("冰镇西瓜", FeedWatermelon),
         ])),
-        MenuItem::action("回到屏幕底部任务栏上方", ResetPositions),
+        MenuItem::action(
+            if pomodoro_running {
+                "暂停专注"
+            } else {
+                "开始专注"
+            },
+            TogglePomodoro,
+        ),
         MenuItem::separator(),
-        MenuItem::action("退出贴贴桌宠", QuitApp),
+        MenuItem::action("鼠标穿透", ToggleClickThrough).checked(click_through),
+        MenuItem::action("自由漫步", TogglePatrol).checked(patrol),
+        MenuItem::action("暂停待机闲聊", ToggleMuted).checked(muted),
+        MenuItem::submenu(Menu::new("缩放").items([
+            MenuItem::action("75%", Scale75).checked((scale - 0.75).abs() < 0.05),
+            MenuItem::action("100%", Scale100).checked((scale - 1.0).abs() < 0.05),
+            MenuItem::action("125%", Scale125).checked((scale - 1.25).abs() < 0.05),
+            MenuItem::action("150%", Scale150).checked((scale - 1.5).abs() < 0.05),
+        ])),
+        MenuItem::action("复位到任务栏", ResetPositions),
+        MenuItem::separator(),
+        MenuItem::action("打开面板", OpenCompanion),
+        MenuItem::action("退出", QuitApp),
     ]
 }
