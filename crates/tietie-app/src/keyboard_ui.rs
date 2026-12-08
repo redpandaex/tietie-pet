@@ -47,16 +47,24 @@ pub fn keyboard_metrics(width_px: f32) -> KeyboardMetrics {
     let outer_pad_x = if wide {
         (width_px * 0.028).clamp(7.0, 10.0)
     } else {
-        (width_px * 0.026).clamp(4.5, 6.5)
+        (width_px * 0.025).clamp(3.8, 6.0)
     };
     let outer_pad_top = if wide { 6.5 } else { 4.5 };
     let outer_pad_bottom = if wide { 7.5 } else { 5.5 };
-    let plate_pad = if wide { 3.0 } else { 2.0 };
-    let gap = if wide { 2.4 } else { 1.6 };
+    let plate_pad = if wide {
+        3.0
+    } else {
+        (width_px * 0.0095).clamp(1.5, 2.2)
+    };
+    let gap = if wide {
+        2.4
+    } else {
+        (width_px * 0.0075).clamp(1.1, 1.8)
+    };
     let key_h = if wide {
         (width_px * 0.058).clamp(14.5, 21.0)
     } else {
-        (width_px * 0.056).clamp(9.5, 14.0)
+        (width_px * 0.062).clamp(10.0, 14.5)
     };
     let lip_h = if wide { 3.5 } else { 2.5 };
     let status_bar_h = if wide { 2.5 } else { 2.0 };
@@ -141,7 +149,7 @@ pub fn render_mini_keyboard(
     let legend_px = if wide {
         (m.key_h * 0.44).clamp(7.0, 9.0)
     } else {
-        (m.key_h * 0.44).clamp(5.5, 7.0)
+        (m.key_h * 0.50).clamp(5.6, 7.6)
     };
 
     // 顶部极简 2.5px 柔光状态灯丝（纯视觉微光，零文字）
@@ -395,7 +403,13 @@ fn render_keycap(
     let ink_hex = lerp_rgb(rest_ink, 0xFFFFFF, (glow_clamped * 1.35).clamp(0.0, 1.0));
 
     let radius = if key_h >= 14.0 { 4.2 } else { 3.0 };
-    let max_skirt = if key_h >= 14.0 { 2.4 } else { 1.7 };
+    let max_skirt = if key_h >= 14.0 {
+        2.4
+    } else if key_h >= 12.0 {
+        1.8
+    } else {
+        1.5
+    };
     let travel = max_skirt * 0.78 * press_depth;
     let face_h = (key_h - max_skirt).max(4.0);
 
@@ -507,14 +521,14 @@ fn build_keycap_mark(
                     .into_any_element(),
             )
         }
-        // 常规主键：宽版显示清晰单字符；单熊迷你版在 F/J 显示极简盲打定位点，整体干干净净像果冻键帽
+        // 常规主键：开启刻字时显示清晰居中单字符（紧凑单熊与宽版双熊均完整显示，0.75x 缩放下依然不丢失）
         _ => {
-            if show_legends && spec.label.len() == 1 && w >= 11.0 {
+            if show_legends && spec.label.len() == 1 && w >= 7.5 {
                 Some(
                     div()
                         .font_family("Segoe UI")
                         .text_size(px(legend_px))
-                        .line_height(px(legend_px + 1.0))
+                        .line_height(px(legend_px + 0.5))
                         .font_weight(if glow > 0.35 {
                             FontWeight::BOLD
                         } else {

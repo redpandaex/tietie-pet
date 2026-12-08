@@ -1,4 +1,4 @@
-//! 透明无边框置顶宠物浮窗 View（常规 180×180；单熊键盘同步模式自动平滑切换为 194×236 键桌浮窗）。
+//! 透明无边框置顶宠物浮窗 View（常规 180×180；单熊键盘同步模式自动平滑切换为 238×248 键桌浮窗）。
 //!
 //! - 60 FPS 异步循环推进 `PetSimulation` 状态机与 `FramePlayer` 帧动画；
 //! - 左键按下位移 > 5px 进入自定义平滑拖拽（Win32 `GetCursorPos` + `SetWindowPos`，免受 Aero Snap 干扰），
@@ -26,8 +26,8 @@ use crate::state::{self, AppState, ProximityAction};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
-pub const SOLO_TYPING_BASE_W: f32 = 204.0;
-const SOLO_TYPING_BASE_H: f32 = 228.0;
+pub const SOLO_TYPING_BASE_W: f32 = 238.0;
+const SOLO_TYPING_BASE_H: f32 = 248.0;
 
 #[derive(Debug, Clone, Copy)]
 enum PointerState {
@@ -598,11 +598,11 @@ impl PetOverlayView {
         let frame_image = clip.frame(snap.solo_frame, Facing::Right);
 
         let win_w = self.current_window_w();
-        let kb_w = (182.0 * self.pet_scale).round();
+        let kb_w = (218.0 * self.pet_scale).round();
         let kb_m = keyboard_metrics(kb_w);
         let shadow_pad_b = (12.0 * self.pet_scale).round();
 
-        let sprite_size = (146.0 * self.pet_scale).round();
+        let sprite_size = (150.0 * self.pet_scale).round();
         // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到奶白键盘上沿内 2px
         let torso_from_bottom = sprite_size * (20.0 / 256.0);
         let press_down = snap.solo_pulse * 1.9 * self.pet_scale;
@@ -636,7 +636,7 @@ impl PetOverlayView {
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
-            // 下层：现代奶白 3D 迷你机械键盘（极简无刻键帽 + 角色专属柔光余晖与涟漪星尘）
+            // 下层：现代奶白 3D 迷你机械键盘（清晰单字符刻字 + 角色专属柔光余晖与涟漪星尘）
             .child(
                 div()
                     .absolute()
@@ -646,7 +646,7 @@ impl PetOverlayView {
                     .opacity(opacity)
                     .flex()
                     .justify_center()
-                    .child(render_mini_keyboard(&snap, kb_w, false, theme)),
+                    .child(render_mini_keyboard(&snap, kb_w, true, theme)),
             )
             // 上层：Bongo Cat 趴键盘小熊（平直胸口紧贴键盘上沿，拍键小爪自然跨在键盘顶缘）
             .child(
