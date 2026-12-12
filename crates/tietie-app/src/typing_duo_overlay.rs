@@ -11,15 +11,16 @@ use gpui::{
     Context, MouseButton, MouseDownEvent, ObjectFit, ScrollWheelEvent, Window, div, img,
     prelude::*, px, rgb, size,
 };
-use tietie_core::{BearKind, Facing, TypingTier, WorkArea};
+use tietie_core::{BearKind, BreakPose, Facing, TypingTier, WorkArea};
 
-use crate::keyboard_ui::{KeyboardTheme, keyboard_metrics, render_mini_keyboard};
+use crate::keyboard_ui::{KeyboardCache, KeyboardTheme, desk_snack, keyboard_metrics};
 use crate::platform::{
     self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint,
     RawKeyboardMonitor,
 };
 use crate::sprites::SpriteCache;
-use crate::state;
+use crate::play::{self, Costume};
+use crate::state::{self, AppState};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
 const OCCLUDED_TICK_INTERVAL: Duration = Duration::from_millis(160);
@@ -50,6 +51,7 @@ pub struct DuoTypingOverlayView {
     native_handle: Option<NativeWindowHandle>,
     sprites: SpriteCache,
     raw_keyboard: RawKeyboardMonitor,
+    keyboard: KeyboardCache,
     work_area: WorkArea,
     x: f32,
     y: f32,
@@ -88,6 +90,7 @@ impl DuoTypingOverlayView {
             native_handle,
             sprites,
             raw_keyboard,
+            keyboard: KeyboardCache::default(),
             work_area,
             x,
             y,
@@ -426,6 +429,7 @@ impl DuoTypingOverlayView {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+        play::check_return(cx);
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_tick)
@@ -540,9 +544,23 @@ impl DuoTypingOverlayView {
     }
 }
 
+/// 空格碰爪时先弹出，再缓缓上浮淡出。进度来自按下事件，与渲染帧率无关。
+fn heart_motion(progress: f32) -> (f32, f32, f32) {
+    let t = progress.clamp(0.0, 1.0);
+    let lift = 26.0 * (1.0 - (1.0 - t).powi(3));
+    let scale = if t < 0.25 {
+        0.55 + 0.57 * (1.0 - (1.0 - 4.0 * t).powi(2))
+    } else {
+        1.12 - 0.22 * (t - 0.25) / 0.75
+    };
+    let opacity = (t * 8.0).min(1.0).min((1.0 - t) / 0.375);
+    (lift, scale, opacity)
+}
+
 impl Render for DuoTypingOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.raw_keyboard.snapshot();
+        let facing = cx.global::<AppState>().save.preferences.keyboard_facing;
+        let snap = self.raw_keyboard.snapshot(facing);
         let yier_image = self
             .sprites
             .clip(BearKind::Yier, snap.duo_yier_clip)
@@ -576,10 +594,11 @@ impl Render for DuoTypingOverlayView {
         let bubu_left =
             win_cx + pair_half_span - bubu_w * 0.5 + snap.duo_bubu_lean_x * 2.2 * self.scale;
 
-        // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到键盘上沿内 2px
+        // 对齐胸口和键盘远端，拍下的爪子搭在第一排键帽上。
         let yier_torso_from_bottom = yier_h * (20.0 / 256.0);
         let bubu_torso_from_bottom = bubu_h * (20.0 / 256.0);
-        let kb_top_y = kb_bottom + kb_m.total_height - 2.0 * self.scale;
+        let desk_top = kb_bottom + kb_m.total_height;
+        let kb_top_y = desk_top - 5.0 * self.scale;
 
         // 按键时向下轻拍（正脉冲降低 bottom），同侧回弹微抬，待机双熊错峰轻柔呼吸（无鬼畜抖动）
         let (yier_breath, bubu_breath) = match snap.tier {
@@ -602,6 +621,37 @@ impl Render for DuoTypingOverlayView {
 
         let opacity = if self.click_through { 0.74 } else { 1.0 };
 
+        let games = &cx.global::<AppState>().play;
+        let hiding = games.hiding();
+        let costume = games.costume((self.x + win_cx) * self.dpi_scale, snap.paper_elapsed);
+        let message = if hiding {
+            games.hint().map(str::to_owned)
+        } else {
+            self.bubble.clone()
+        };
+        let figures = if let Some(pose) = costume {
+            let together = matches!(pose, Costume::Break(scene) if scene.pose == BreakPose::Phone);
+            let height = if together { 118.0 } else { 106.0 } * self.scale;
+            div().absolute().left_0().right_0().bottom(px(desk_top - 3.0 * self.scale))
+                .flex().items_end().justify_center().gap(px(12.0 * self.scale)).opacity(opacity)
+                .when(!together && !hiding, |row| row.child(
+                    play::figure(&self.sprites.play, BearKind::Yier, pose, height, false)
+                ))
+                .child(play::figure(&self.sprites.play, BearKind::Bubu, pose, height, together))
+        } else {
+            div().absolute().size_full().opacity(opacity)
+                .when(!hiding, |root| root.child(
+                    div().absolute().left(px(yier_left)).bottom(px(yier_bottom))
+                        .w(px(yier_w)).h(px(yier_h))
+                        .child(img(yier_image).size_full().object_fit(ObjectFit::Contain))
+                ))
+                .child(
+                    div().absolute().left(px(bubu_left)).bottom(px(bubu_bottom))
+                        .w(px(bubu_w)).h(px(bubu_h))
+                        .child(img(bubu_image).size_full().object_fit(ObjectFit::Contain))
+                )
+        };
+
         div()
             .id("duo-typing-overlay")
             .size_full()
@@ -620,36 +670,26 @@ impl Render for DuoTypingOverlayView {
                     .opacity(opacity)
                     .flex()
                     .justify_center()
-                    .child(render_mini_keyboard(
-                        &snap,
-                        kb_w,
-                        true,
-                        KeyboardTheme::DuoShared,
-                    )),
+                    .child(self.keyboard.element(&snap, kb_w, facing, KeyboardTheme::DuoShared, cx)),
             )
-            // 上层左侧：一二（独立控制左半区与空格内侧爪，击键朝按键微倾 + 弹性微压）
-            .child(
-                div()
-                    .absolute()
-                    .left(px(yier_left))
-                    .bottom(px(yier_bottom))
-                    .w(px(yier_w))
-                    .h(px(yier_h))
-                    .opacity(opacity)
-                    .child(img(yier_image).size_full().object_fit(ObjectFit::Contain)),
-            )
-            // 上层右侧：布布（独立控制右半区与空格内侧爪，击键朝按键微倾 + 弹性微压）
-            .child(
-                div()
-                    .absolute()
-                    .left(px(bubu_left))
-                    .bottom(px(bubu_bottom))
-                    .w(px(bubu_w))
-                    .h(px(bubu_h))
-                    .opacity(opacity)
-                    .child(img(bubu_image).size_full().object_fit(ObjectFit::Contain)),
-            )
-            .when_some(self.bubble.clone(), |root, text| {
+            .children(desk_snack(
+                cx.global::<AppState>().desk_snack, &self.sprites, self.scale, desk_top,
+                snap.duo_yier_pulse.max(snap.duo_bubu_pulse), opacity,
+            ))
+            .child(figures)
+            .when_some(snap.space_heart_progress.filter(|_| costume.is_none() && !hiding), |root, progress| {
+                let (lift, pop, alpha) = heart_motion(progress);
+                let size = 18.0 * pop * self.scale;
+                root.child(
+                    div().absolute().bottom(px(desk_top + (5.0 + lift) * self.scale))
+                        .left_0().right_0().flex().justify_center()
+                        .opacity(alpha * opacity)
+                        .font_family("Segoe UI Symbol")
+                        .text_size(px(size)).line_height(px(size))
+                        .text_color(rgb(0xF3798E)).child("♥"),
+                )
+            })
+            .when_some(message, |root, text| {
                 root.child(
                     div()
                         .absolute()

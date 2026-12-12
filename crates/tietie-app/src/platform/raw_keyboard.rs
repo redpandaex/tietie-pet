@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tietie_core::{KeyId, TypingSnapshot, TypingTracker};
+use tietie_core::{KeyId, KeyboardFacing, TypingSnapshot, TypingTracker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CAPITAL};
@@ -111,7 +111,7 @@ impl RawKeyboardMonitor {
         }
     }
 
-    pub fn snapshot(&self) -> TypingSnapshot {
+    pub fn snapshot(&self, facing: KeyboardFacing) -> TypingSnapshot {
         match self.sink.state.lock() {
             Ok(mut state) => {
                 let now = Instant::now();
@@ -136,7 +136,7 @@ impl RawKeyboardMonitor {
                         state.tracker.record_key_event(key, false, now);
                     }
                 }
-                let mut snap = state.tracker.snapshot(now);
+                let mut snap = state.tracker.snapshot_for(now, facing);
                 snap.caps_lock_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
                 snap
             }

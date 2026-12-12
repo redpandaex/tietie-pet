@@ -10,6 +10,8 @@ use gpui::{
 };
 use tietie_core::{BearKind, BondLevel, BondUnlock, DisplayMode, SnackKind, TypingMode};
 
+use crate::quick_menu::keyboard_facing_selector;
+use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ReminderRuntime};
 
 const ICON_HEART: &[u8] = include_bytes!("../../../assets/icons/heart.svg");
@@ -19,7 +21,6 @@ const ICON_MOOD: &[u8] = include_bytes!("../../../assets/icons/mood.svg");
 const ICON_FOCUS: &[u8] = include_bytes!("../../../assets/icons/focus.svg");
 const ICON_CLICK_THROUGH: &[u8] = include_bytes!("../../../assets/icons/click_through.svg");
 const ICON_PATROL: &[u8] = include_bytes!("../../../assets/icons/patrol.svg");
-const ICON_SNACK: &[u8] = include_bytes!("../../../assets/icons/snack.svg");
 const ICON_RESET: &[u8] = include_bytes!("../../../assets/icons/reset.svg");
 const ICON_QUIT: &[u8] = include_bytes!("../../../assets/icons/quit.svg");
 const ICON_PAW: &[u8] = include_bytes!("../../../assets/icons/paw.svg");
@@ -73,26 +74,19 @@ impl CompanionView {
 
 impl Render for CompanionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (save, reminders, yier_portrait, bubu_portrait, app_icon, duo_active) = {
-            let app = cx.global::<AppState>();
-            (
-                app.save.clone(),
-                app.reminders,
-                app.sprites.portrait(BearKind::Yier),
-                app.sprites.portrait(BearKind::Bubu),
-                app.sprites.app_icon(),
-                app.duo_overlay.is_some(),
-            )
-        };
+        let app = cx.global::<AppState>();
+        let save = &app.save;
+        let reminders = app.reminders;
+        let app_icon = app.sprites.app_icon();
 
         let active_tab = self.tab;
         let click_through = save.preferences.click_through;
 
         let body = match active_tab {
             CompanionTab::Care => {
-                render_care_tab(&save, yier_portrait, bubu_portrait, duo_active).into_any_element()
+                render_care_tab(save, &app.sprites, app.duo_overlay.is_some()).into_any_element()
             }
-            CompanionTab::Growth => render_growth_tab(&save, reminders).into_any_element(),
+            CompanionTab::Growth => render_growth_tab(save, reminders).into_any_element(),
         };
 
         div()
@@ -276,8 +270,7 @@ fn render_custom_titlebar(
 
 fn render_care_tab(
     save: &tietie_memory::SaveState,
-    yier_portrait: std::sync::Arc<gpui::RenderImage>,
-    bubu_portrait: std::sync::Arc<gpui::RenderImage>,
+    sprites: &SpriteCache,
     duo_active: bool,
 ) -> impl IntoElement {
     let growth = &save.growth;
@@ -354,8 +347,8 @@ fn render_care_tab(
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(avatar_tile(yier_portrait, 0xF9DED3))
-                                .child(avatar_tile(bubu_portrait, 0xEEDACA)),
+                                .child(avatar_tile(sprites.portrait(BearKind::Yier), 0xF9DED3))
+                                .child(avatar_tile(sprites.portrait(BearKind::Bubu), 0xEEDACA)),
                         ),
                 )
                 .child(
@@ -454,16 +447,16 @@ fn render_care_tab(
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .child(snack_button("snack-milk-tea", SnackKind::MilkTea, true))
+                        .child(snack_button("snack-milk-tea", SnackKind::MilkTea, sprites))
                         .child(snack_button(
                             "snack-cake",
                             SnackKind::StrawberryCake,
-                            false,
+                            sprites,
                         ))
                         .child(snack_button(
                             "snack-watermelon",
                             SnackKind::Watermelon,
-                            false,
+                            sprites,
                         )),
                 )
                 .child(
@@ -476,12 +469,14 @@ fn render_care_tab(
                             ICON_PAW,
                             state::pat_visible_bears,
                         ))
-                        .child(secondary_action_button(
-                            "care-duo-hug",
-                            "双熊抱抱",
-                            ICON_HEART,
-                            state::trigger_duo_hug,
-                        )),
+                        .when(display_mode == DisplayMode::Dual && !duo_active, |row| {
+                            row.child(secondary_action_button(
+                                "care-duo-hug",
+                                "双熊抱抱",
+                                ICON_HEART,
+                                state::trigger_duo_hug,
+                            ))
+                        }),
                 ),
         )
         // 4. 聚合桌面控制卡（键盘 / 角色 / 穿透 / 漫步）
@@ -528,6 +523,9 @@ fn render_care_tab(
                             TypingMode::DuoShared,
                         )),
                 ))
+                .when(typing_mode.is_active(), |card| {
+                    card.child(control_row("朝向", keyboard_facing_selector(prefs.keyboard_facing)))
+                })
                 .child(control_row(
                     "角色",
                     div()
@@ -699,11 +697,7 @@ fn render_growth_tab(
                                 .font_weight(FontWeight::MEDIUM)
                                 .hover(|s| s.bg(rgb(ACCENT_HOVER)))
                                 .on_click(|_, _, cx| cx.defer(state::toggle_pomodoro))
-                                .child(if reminders.pomodoro_running {
-                                    "暂停"
-                                } else {
-                                    "开始"
-                                }),
+                                .child(reminders.pomodoro_action(prefs.pomodoro_mins)),
                         )
                         .child(
                             div()
@@ -1032,7 +1026,7 @@ fn render_growth_tab(
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(INK_PRIMARY))
-                                .child("暂停待机闲聊"),
+                                .child("暂停闲聊和自动互动"),
                         )
                         .child(switch_pill(prefs.muted)),
                 ),
@@ -1093,13 +1087,7 @@ fn tab_pill(
         })
 }
 
-fn snack_button(id: &'static str, snack: SnackKind, primary: bool) -> impl IntoElement {
-    let (bg, border, ink, hover_bg) = if primary {
-        (ACCENT, ACCENT, BG_CARD, ACCENT_HOVER)
-    } else {
-        (BG_CARD, BORDER_SUBTLE, INK_PRIMARY, BG_HOVER)
-    };
-
+fn snack_button(id: &'static str, snack: SnackKind, sprites: &SpriteCache) -> impl IntoElement {
     div()
         .id(id)
         .flex_1()
@@ -1107,20 +1095,20 @@ fn snack_button(id: &'static str, snack: SnackKind, primary: bool) -> impl IntoE
         .px(px(8.0))
         .rounded(px(11.0))
         .rounded_smoothing(0.6)
-        .bg(rgb(bg))
+        .bg(rgb(BG_CARD))
         .border_1()
-        .border_color(rgb(border))
-        .text_color(rgb(ink))
+        .border_color(rgb(BORDER_SUBTLE))
+        .text_color(rgb(INK_PRIMARY))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .gap(px(5.0))
-        .hover(move |s| s.bg(rgb(hover_bg)))
+        .hover(|s| s.bg(rgb(BG_HOVER)).border_color(rgb(BORDER_SELECTED)))
         .on_click(move |_, _, cx| {
             cx.defer(move |cx| state::feed_snack_kind(snack, cx));
         })
-        .child(icon(ICON_SNACK, ink).size(px(15.0)))
+        .child(img(sprites.snack(snack)).size(px(25.0)).object_fit(ObjectFit::Contain))
         .child(
             div()
                 .text_size(px(12.0))

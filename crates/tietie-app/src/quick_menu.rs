@@ -1,21 +1,24 @@
 //! 桌面右键极简悬浮微菜单（不依赖主伴生面板，直接在桌宠旁一键完成全部高频控制）。
 //!
 //! - 右键任意桌宠浮窗在光标附近弹出，自动贴合当前显示器工作区边界；
-//! - 零冗余小字说明：仅保留键盘、角色、尺寸、快捷互动、核心开关与复位/详情/退出；
+//! - 首页提供陪伴互动，设置页调整键盘、角色、大小和流汗时长；
 //! - 点击菜单外失焦或按 `Esc` 立即自动收起。
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent, Subscription, Window, div,
-    prelude::*, px, rgb, rgba,
+    BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, Subscription, Window,
+    div, img, prelude::*, px, rgb, rgba, svg,
 };
-use tietie_core::{DisplayMode, SnackKind, TypingMode};
+use tietie_core::{BearKind, DisplayMode, KeyboardFacing, SnackKind, TypingMode};
+use tietie_memory::PetPreferences;
 
-use crate::state::{self, AppState};
+use crate::play;
+use crate::sprites::SpriteCache;
+use crate::state::{self, AppState, ReminderRuntime};
 
 pub const QUICK_MENU_W: f32 = 244.0;
-pub const QUICK_MENU_H: f32 = 336.0;
+pub const QUICK_MENU_H: f32 = 252.0;
 
 const BG_CARD: u32 = 0xFFFCF8;
 const BORDER_CARD: u32 = 0xE6D7C9;
@@ -33,6 +36,7 @@ const QUIT_HOVER: u32 = 0xF7DDDA;
 
 pub struct QuickMenuView {
     focus_handle: FocusHandle,
+    settings_open: bool,
     opened_at: Instant,
     was_ever_active: bool,
     _activation_sub: Subscription,
@@ -49,12 +53,24 @@ impl QuickMenuView {
                 view.was_ever_active = true;
             } else if view.was_ever_active || view.opened_at.elapsed() >= Duration::from_millis(160)
             {
-                cx.defer(state::close_quick_menu);
+                let id = window.window_handle().window_id();
+                cx.defer(move |cx| {
+                    // 上一轮弹窗的失焦事件可能晚于下一轮菜单的打开。
+                    if let Some(menu) = cx.global::<AppState>().quick_menu
+                        && menu.window_id() == id
+                        && menu
+                            .update(cx, |_, window, _| !window.is_window_active())
+                            .unwrap_or(false)
+                    {
+                        state::close_quick_menu(cx);
+                    }
+                });
             }
         });
 
         Self {
             focus_handle,
+            settings_open: false,
             opened_at: Instant::now(),
             was_ever_active,
             _activation_sub: activation_sub,
@@ -68,253 +84,466 @@ impl QuickMenuView {
     }
 }
 
+const PAW_SVG: &[u8] = include_bytes!("../../../assets/icons/paw.svg");
+const HEART_SVG: &[u8] = include_bytes!("../../../assets/icons/heart.svg");
+
 impl Render for QuickMenuView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (prefs, reminders) = {
-            let app = cx.global::<AppState>();
-            (app.save.preferences.clone(), app.reminders)
-        };
-
-        let typing_mode = prefs.typing_mode;
-        let typing_sweat_secs = prefs.typing_sweat_secs;
-        let display_mode = prefs.display_mode;
-        let scale = prefs.scale;
-        let click_through = prefs.click_through;
-        let patrol_enabled = prefs.patrol_enabled;
-        let pomodoro_text = if reminders.pomodoro_running {
-            format_mm_ss(reminders.pomodoro_remaining_secs)
+        let app = cx.global::<AppState>();
+        let prefs = &app.save.preferences;
+        let mut heading = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(14.0))
+            .font_weight(FontWeight::SEMIBOLD);
+        let body = if self.settings_open {
+            heading = heading
+                .child(icon_svg(PAW_SVG, ACCENT, 16.0))
+                .child("桌宠设置");
+            settings_page(prefs).into_any_element()
         } else {
-            "开始".to_string()
+            for kind in [BearKind::Yier, BearKind::Bubu] {
+                if prefs.display_mode.shows(kind) {
+                    heading = heading.child(mini_portrait(app.sprites.portrait(kind), 25.0));
+                }
+            }
+            let title = match prefs.display_mode {
+                DisplayMode::Dual => "一二和布布",
+                DisplayMode::YierOnly => "一二",
+                DisplayMode::BubuOnly => "布布",
+            };
+            heading = heading.child(title);
+            interaction_page(
+                prefs,
+                app.reminders,
+                app.duo_overlay.is_some(),
+                app.play.hiding(),
+                &app.sprites,
+            )
+            .into_any_element()
         };
+        let settings_open = self.settings_open;
 
         div()
             .id("pet-quick-menu-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .p(px(10.0))
+            .p(px(8.0))
             .font_family("Microsoft YaHei UI")
             .text_color(rgb(INK_PRIMARY))
             .child(
                 div()
                     .size_full()
                     .px(px(10.0))
-                    .py(px(9.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
                     .rounded(px(14.0))
                     .rounded_smoothing(0.6)
                     .bg(rgb(BG_CARD))
                     .border_1()
                     .border_color(rgb(BORDER_CARD))
                     .shadow(vec![
-                        BoxShadow::new(px(0.0), px(6.0), rgba(0x3C292226))
-                            .blur_radius(px(14.0))
-                            .spread_radius(px(0.0)),
-                        BoxShadow::new(px(0.0), px(1.5), rgba(0x3C292214))
-                            .blur_radius(px(3.0))
-                            .spread_radius(px(0.0)),
+                        BoxShadow::new(px(0.0), px(2.0), rgba(0x3C292225)).blur_radius(px(7.0)),
                     ])
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    // 1. 键盘同步
-                    .child(inline_segment_row(
-                        "键盘",
-                        div()
-                            .flex_1()
-                            .h(px(28.0))
-                            .p(px(2.0))
-                            .gap(px(2.0))
-                            .rounded(px(8.5))
-                            .bg(rgb(TRACK_BG))
-                            .border_1()
-                            .border_color(rgb(TRACK_BORDER))
-                            .flex()
-                            .child(segment_btn(
-                                "qm-typing-off",
-                                "关",
-                                typing_mode == TypingMode::Off,
-                                |cx| state::set_typing_mode(TypingMode::Off, cx),
-                            ))
-                            .child(segment_btn(
-                                "qm-typing-solo",
-                                "单熊",
-                                typing_mode == TypingMode::Solo,
-                                |cx| state::set_typing_mode(TypingMode::Solo, cx),
-                            ))
-                            .child(segment_btn(
-                                "qm-typing-duo",
-                                "双熊",
-                                typing_mode == TypingMode::DuoShared,
-                                |cx| state::set_typing_mode(TypingMode::DuoShared, cx),
-                            )),
-                    ))
-                    // 2. 显示角色
-                    .child(inline_segment_row(
-                        "角色",
-                        div()
-                            .flex_1()
-                            .h(px(28.0))
-                            .p(px(2.0))
-                            .gap(px(2.0))
-                            .rounded(px(8.5))
-                            .bg(rgb(TRACK_BG))
-                            .border_1()
-                            .border_color(rgb(TRACK_BORDER))
-                            .flex()
-                            .child(segment_btn(
-                                "qm-mode-dual",
-                                "双熊",
-                                display_mode == DisplayMode::Dual,
-                                |cx| state::set_display_mode(DisplayMode::Dual, cx),
-                            ))
-                            .child(segment_btn(
-                                "qm-mode-yier",
-                                "一二",
-                                display_mode == DisplayMode::YierOnly,
-                                |cx| state::set_display_mode(DisplayMode::YierOnly, cx),
-                            ))
-                            .child(segment_btn(
-                                "qm-mode-bubu",
-                                "布布",
-                                display_mode == DisplayMode::BubuOnly,
-                                |cx| state::set_display_mode(DisplayMode::BubuOnly, cx),
-                            )),
-                    ))
-                    // 3. 宠物缩放
-                    .child(inline_segment_row(
-                        "尺寸",
-                        div()
-                            .flex_1()
-                            .h(px(26.0))
-                            .p(px(2.0))
-                            .gap(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(TRACK_BG))
-                            .border_1()
-                            .border_color(rgb(TRACK_BORDER))
-                            .flex()
-                            .child(scale_chip("qm-s75", "75", 0.75, scale))
-                            .child(scale_chip("qm-s100", "100", 1.0, scale))
-                            .child(scale_chip("qm-s125", "125", 1.25, scale))
-                            .child(scale_chip("qm-s150", "150", 1.5, scale)),
-                    ))
-                    // 4. 流汗时长（免面板一键调节）
-                    .child(inline_segment_row(
-                        "流汗",
-                        div()
-                            .flex_1()
-                            .h(px(26.0))
-                            .p(px(2.0))
-                            .gap(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(TRACK_BG))
-                            .border_1()
-                            .border_color(rgb(TRACK_BORDER))
-                            .flex()
-                            .child(sweat_chip("qm-sw15", "15s", 15, typing_sweat_secs))
-                            .child(sweat_chip("qm-sw30", "30s", 30, typing_sweat_secs))
-                            .child(sweat_chip("qm-sw60", "60s", 60, typing_sweat_secs))
-                            .child(sweat_chip("qm-sw0", "关", 0, typing_sweat_secs)),
-                    ))
-                    .child(divider())
-                    // 4. 快捷互动（点完即响应并收起）
                     .child(
                         div()
                             .w_full()
-                            .flex()
-                            .gap(px(5.0))
-                            .child(action_chip("qm-tea", "奶茶", |cx| {
-                                state::close_quick_menu(cx);
-                                state::feed_snack_kind(SnackKind::MilkTea, cx);
-                            }))
-                            .child(action_chip("qm-cake", "蛋糕", |cx| {
-                                state::close_quick_menu(cx);
-                                state::feed_snack_kind(SnackKind::StrawberryCake, cx);
-                            }))
-                            .child(action_chip("qm-hug", "抱抱", |cx| {
-                                state::close_quick_menu(cx);
-                                state::trigger_duo_hug(cx);
-                            })),
-                    )
-                    .child(divider())
-                    // 5. 高频开关与番茄钟
-                    .child(toggle_row("qm-through", "鼠标穿透", click_through, |cx| {
-                        let next = !cx.global::<AppState>().save.preferences.click_through;
-                        state::set_click_through(next, cx);
-                        if next {
-                            state::close_quick_menu(cx);
-                        }
-                    }))
-                    .child(toggle_row("qm-patrol", "自由漫步", patrol_enabled, |cx| {
-                        let next = !cx.global::<AppState>().save.preferences.patrol_enabled;
-                        state::set_patrol_enabled(next, cx);
-                    }))
-                    .child(
-                        div()
-                            .id("qm-pomodoro")
-                            .w_full()
-                            .h(px(26.0))
-                            .px(px(6.0))
-                            .rounded(px(7.5))
-                            .cursor_pointer()
+                            .h(px(28.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .on_click(|_, _, cx| cx.defer(state::toggle_pomodoro))
+                            .child(heading)
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(INK_PRIMARY))
-                                    .child("番茄钟"),
-                            )
-                            .child(
-                                div()
+                                    .id("qm-page")
+                                    .h(px(24.0))
                                     .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(rgb(if reminders.pomodoro_running {
-                                        BG_SELECTED
-                                    } else {
-                                        TRACK_BG
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(ACCENT))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.settings_open = !view.settings_open;
+                                        cx.notify();
                                     }))
-                                    .font_family(if reminders.pomodoro_running {
-                                        "Consolas"
+                                    .child(if settings_open {
+                                        "‹ 返回"
                                     } else {
-                                        "Microsoft YaHei UI"
-                                    })
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if reminders.pomodoro_running {
-                                        ACCENT
-                                    } else {
-                                        INK_SECONDARY
-                                    }))
-                                    .child(pomodoro_text),
+                                        "设置 ›"
+                                    }),
                             ),
                     )
-                    .child(divider())
-                    // 6. 底部工具行：复位 / 面板 / 退出
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap(px(4.0))
-                            .child(footer_btn("qm-reset", "复位", INK_SECONDARY, BG_HOVER, |cx| {
-                                state::close_quick_menu(cx);
-                                state::reset_positions(cx);
-                            }))
-                            .child(footer_btn("qm-panel", "面板", INK_PRIMARY, BG_HOVER, |cx| {
-                                state::close_quick_menu(cx);
-                                state::open_or_focus_companion(cx);
-                            }))
-                            .child(footer_btn("qm-quit", "退出", QUIT_INK, QUIT_HOVER, |cx| {
-                                state::close_quick_menu(cx);
-                                state::quit_app(cx);
-                            })),
-                    ),
+                    .child(body),
             )
     }
+}
+
+fn interaction_page(
+    prefs: &PetPreferences,
+    reminders: ReminderRuntime,
+    duo_active: bool,
+    hiding: bool,
+    sprites: &SpriteCache,
+) -> impl IntoElement {
+    let can_hug = prefs.display_mode == DisplayMode::Dual && !duo_active;
+    div()
+        .flex_1()
+        .w_full()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(5.0))
+                .child(interaction_btn(
+                    "qm-pat",
+                    "摸摸头",
+                    icon_svg(PAW_SVG, ACCENT, 15.0),
+                    !can_hug,
+                    state::pat_visible_bears,
+                ))
+                .when(can_hug, |row| {
+                    row.child(interaction_btn(
+                        "qm-hug",
+                        "抱抱",
+                        icon_svg(HEART_SVG, ACCENT, 15.0),
+                        true,
+                        state::trigger_duo_hug,
+                    ))
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(5.0))
+                .child(snack_chip("qm-tea", "奶茶", SnackKind::MilkTea, sprites))
+                .child(snack_chip(
+                    "qm-cake",
+                    "蛋糕",
+                    SnackKind::StrawberryCake,
+                    sprites,
+                ))
+                .child(snack_chip(
+                    "qm-melon",
+                    "西瓜",
+                    SnackKind::Watermelon,
+                    sprites,
+                )),
+        )
+        .child(divider())
+        .child(toggle_row(
+            "qm-through",
+            "鼠标穿透",
+            prefs.click_through,
+            |cx| {
+                let next = !cx.global::<AppState>().save.preferences.click_through;
+                if next {
+                    state::close_quick_menu(cx);
+                }
+                state::set_click_through(next, cx);
+            },
+        ))
+        .child(toggle_row(
+            "qm-patrol",
+            "自由漫步",
+            prefs.patrol_enabled,
+            |cx| {
+                let next = !cx.global::<AppState>().save.preferences.patrol_enabled;
+                state::set_patrol_enabled(next, cx);
+            },
+        ))
+        .child(pomodoro_row(reminders, prefs.pomodoro_mins))
+        .child(divider())
+        .child(
+            div()
+                .flex()
+                .gap(px(2.0))
+                .child(footer_btn("qm-break", "摸鱼", ACCENT, BG_HOVER, |cx| {
+                    state::close_quick_menu(cx);
+                    play::start_phone(cx);
+                }))
+                .when(
+                    prefs.display_mode.shows(BearKind::Yier) && !prefs.click_through,
+                    |row| {
+                        row.child(footer_btn(
+                            "qm-hide",
+                            if hiding { "叫回来" } else { "捉迷藏" },
+                            ACCENT,
+                            BG_HOVER,
+                            |cx| {
+                                state::close_quick_menu(cx);
+                                play::toggle_hide(cx);
+                            },
+                        ))
+                    },
+                )
+                .child(footer_btn(
+                    "qm-panel",
+                    "面板",
+                    INK_SECONDARY,
+                    BG_HOVER,
+                    state::open_or_focus_companion,
+                )),
+        )
+}
+
+fn settings_page(prefs: &PetPreferences) -> impl IntoElement {
+    div()
+        .flex_1()
+        .w_full()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(inline_segment_row(
+            "键盘",
+            settings_track().children(
+                [
+                    ("qm-typing-off", "关", TypingMode::Off),
+                    ("qm-typing-solo", "单熊", TypingMode::Solo),
+                    ("qm-typing-duo", "双熊", TypingMode::DuoShared),
+                ]
+                .map(|(id, label, mode)| {
+                    segment_btn(id, label, mode == prefs.typing_mode, move |cx| {
+                        state::set_typing_mode(mode, cx)
+                    })
+                }),
+            ),
+        ))
+        .child(inline_segment_row(
+            "朝向",
+            keyboard_facing_selector(prefs.keyboard_facing),
+        ))
+        .child(inline_segment_row(
+            "角色",
+            settings_track().children(
+                [
+                    ("qm-mode-dual", "双熊", DisplayMode::Dual),
+                    ("qm-mode-yier", "一二", DisplayMode::YierOnly),
+                    ("qm-mode-bubu", "布布", DisplayMode::BubuOnly),
+                ]
+                .map(|(id, label, mode)| {
+                    segment_btn(id, label, mode == prefs.display_mode, move |cx| {
+                        state::set_display_mode(mode, cx)
+                    })
+                }),
+            ),
+        ))
+        .child(inline_segment_row(
+            "尺寸",
+            settings_track().children(
+                [
+                    ("qm-s75", "75%", 0.75),
+                    ("qm-s100", "100%", 1.0),
+                    ("qm-s125", "125%", 1.25),
+                    ("qm-s150", "150%", 1.5),
+                ]
+                .map(|(id, label, scale)| {
+                    segment_btn(id, label, (prefs.scale - scale).abs() < 0.05, move |cx| {
+                        state::set_pet_scale(scale, cx)
+                    })
+                }),
+            ),
+        ))
+        .child(inline_segment_row(
+            "流汗",
+            settings_track().children(
+                [
+                    ("qm-sw15", "15s", 15),
+                    ("qm-sw30", "30s", 30),
+                    ("qm-sw60", "60s", 60),
+                    ("qm-sw0", "关", 0),
+                ]
+                .map(|(id, label, secs)| {
+                    segment_btn(id, label, prefs.typing_sweat_secs == secs, move |cx| {
+                        state::set_typing_sweat_secs(secs, cx)
+                    })
+                }),
+            ),
+        ))
+        .child(divider())
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(4.0))
+                .child(footer_btn(
+                    "qm-reset",
+                    "复位",
+                    INK_SECONDARY,
+                    BG_HOVER,
+                    |cx| {
+                        state::close_quick_menu(cx);
+                        state::reset_positions(cx);
+                    },
+                ))
+                .child(footer_btn(
+                    "qm-quit",
+                    "退出",
+                    QUIT_INK,
+                    QUIT_HOVER,
+                    state::quit_app,
+                )),
+        )
+}
+
+pub fn keyboard_facing_selector(current: KeyboardFacing) -> impl IntoElement {
+    settings_track().children(
+        [
+            ("face-bear", "朝小熊", KeyboardFacing::Bear),
+            ("face-viewer", "朝我", KeyboardFacing::Viewer),
+        ]
+        .map(|(id, label, facing)| {
+            segment_btn(id, label, current == facing, move |cx| {
+                state::set_keyboard_facing(facing, cx)
+            })
+        }),
+    )
+}
+
+fn settings_track() -> gpui::Div {
+    div()
+        .flex_1()
+        .h(px(27.0))
+        .flex()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .bg(rgb(TRACK_BG))
+        .border_1()
+        .border_color(rgb(TRACK_BORDER))
+}
+
+fn mini_portrait(image: std::sync::Arc<gpui::RenderImage>, size: f32) -> impl IntoElement {
+    img(image)
+        .size(px(size))
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+}
+
+fn icon_svg(bytes: &'static [u8], color: u32, size: f32) -> impl IntoElement {
+    svg()
+        .data(bytes)
+        .text_color(rgb(color))
+        .size(px(size))
+        .flex_shrink_0()
+}
+
+fn interaction_btn(
+    id: &'static str,
+    label: &'static str,
+    icon: impl IntoElement,
+    highlighted: bool,
+    on_click: fn(&mut gpui::App),
+) -> impl IntoElement {
+    let (bg, border) = if highlighted {
+        (BG_SELECTED, BORDER_SELECTED)
+    } else {
+        (BG_CARD, BORDER_CARD)
+    };
+
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .h(px(30.0))
+        .px(px(8.0))
+        .rounded(px(9.0))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(BG_HOVER)).border_color(rgb(BORDER_SELECTED)))
+        .on_click(move |_, _, cx| {
+            cx.defer(move |cx| {
+                state::close_quick_menu(cx);
+                on_click(cx);
+            })
+        })
+        .child(icon)
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(INK_PRIMARY))
+                .whitespace_nowrap()
+                .child(label),
+        )
+}
+
+fn pomodoro_row(reminders: ReminderRuntime, minutes: u32) -> impl IntoElement {
+    let running = reminders.pomodoro_running;
+    div()
+        .id("qm-pomodoro")
+        .w_full()
+        .h(px(26.0))
+        .px(px(6.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(BG_HOVER)))
+        .on_click(|_, _, cx| cx.defer(state::toggle_pomodoro))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(INK_PRIMARY))
+                        .whitespace_nowrap()
+                        .child("番茄钟"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(if running {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(INK_SECONDARY))
+                        .whitespace_nowrap()
+                        .font_family("Consolas")
+                        .child(format_mm_ss(reminders.pomodoro_remaining_secs)),
+                ),
+        )
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(rgb(if running { BG_SELECTED } else { TRACK_BG }))
+                .border_1()
+                .border_color(rgb(if running {
+                    BORDER_SELECTED
+                } else {
+                    TRACK_BORDER
+                }))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if running { ACCENT } else { INK_PRIMARY }))
+                .whitespace_nowrap()
+                .child(reminders.pomodoro_action(minutes)),
+        )
 }
 
 fn inline_segment_row(label: &'static str, control: impl IntoElement) -> impl IntoElement {
@@ -338,7 +567,7 @@ fn segment_btn(
     id: &'static str,
     label: &'static str,
     active: bool,
-    on_click: fn(&mut gpui::App),
+    on_click: impl Fn(&mut gpui::App) + Copy + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -364,96 +593,40 @@ fn segment_btn(
         .child(label)
 }
 
-fn scale_chip(
+fn snack_chip(
     id: &'static str,
     label: &'static str,
-    target_scale: f32,
-    current_scale: f32,
-) -> impl IntoElement {
-    let active = (current_scale - target_scale).abs() < 0.05;
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family("Consolas")
-        .text_size(px(11.0))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .bg(rgb(if active { BG_CARD } else { TRACK_BG }))
-        .border_1()
-        .border_color(rgb(if active { BORDER_SELECTED } else { TRACK_BG }))
-        .text_color(rgb(if active { ACCENT } else { INK_SECONDARY }))
-        .hover(move |s| s.bg(rgb(if active { BG_CARD } else { BG_HOVER })))
-        .on_click(move |_, _, cx| cx.defer(move |cx| state::set_pet_scale(target_scale, cx)))
-        .child(label)
-}
-
-fn sweat_chip(
-    id: &'static str,
-    label: &'static str,
-    target_secs: u32,
-    current_secs: u32,
-) -> impl IntoElement {
-    let active = current_secs == target_secs;
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(if target_secs == 0 {
-            "Microsoft YaHei UI"
-        } else {
-            "Consolas"
-        })
-        .text_size(px(11.0))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .bg(rgb(if active { BG_CARD } else { TRACK_BG }))
-        .border_1()
-        .border_color(rgb(if active { BORDER_SELECTED } else { TRACK_BG }))
-        .text_color(rgb(if active { ACCENT } else { INK_SECONDARY }))
-        .hover(move |s| s.bg(rgb(if active { BG_CARD } else { BG_HOVER })))
-        .on_click(move |_, _, cx| cx.defer(move |cx| state::set_typing_sweat_secs(target_secs, cx)))
-        .child(label)
-}
-
-fn action_chip(
-    id: &'static str,
-    label: &'static str,
-    on_click: fn(&mut gpui::App),
+    snack: SnackKind,
+    sprites: &SpriteCache,
 ) -> impl IntoElement {
     div()
         .id(id)
         .flex_1()
-        .h(px(28.0))
+        .h(px(30.0))
         .rounded(px(8.0))
-        .bg(rgb(TRACK_BG))
+        .bg(rgb(BG_CARD))
         .border_1()
         .border_color(rgb(TRACK_BORDER))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
+        .gap(px(3.0))
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(INK_PRIMARY))
         .hover(|s| s.bg(rgb(BG_SELECTED)).border_color(rgb(BORDER_SELECTED)))
-        .on_click(move |_, _, cx| cx.defer(on_click))
+        .on_click(move |_, _, cx| {
+            cx.defer(move |cx| {
+                state::close_quick_menu(cx);
+                state::feed_snack_kind(snack, cx);
+            })
+        })
+        .child(
+            img(sprites.snack(snack))
+                .size(px(20.0))
+                .object_fit(ObjectFit::Contain),
+        )
         .child(label)
 }
 

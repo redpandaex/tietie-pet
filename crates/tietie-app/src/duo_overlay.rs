@@ -9,7 +9,7 @@ use gpui::{
     Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb,
 };
 use tietie_assets::FramePlayer;
-use tietie_core::{DuoSceneKind, Facing};
+use tietie_core::{DuoSceneKind, Facing, SnackKind};
 
 use crate::platform::NativeWindowHandle;
 use crate::sprites::SpriteCache;
@@ -87,11 +87,25 @@ impl DuoOverlayView {
         if self.click_through {
             return;
         }
+        self.trigger_pat_reaction(cx);
+        cx.defer(state::record_pat);
+    }
+
+    pub fn trigger_pat_reaction(&mut self, cx: &mut Context<Self>) {
         self.bubble = match self.scene {
             DuoSceneKind::Hug => "贴贴能量 +100%！".to_string(),
             DuoSceneKind::SnackShare => "甜甜草莓双倍治愈~".to_string(),
         };
-        cx.defer(state::record_pat);
+        cx.notify();
+    }
+
+    pub fn trigger_snack_reaction(&mut self, snack: SnackKind, cx: &mut Context<Self>) {
+        self.bubble = match snack {
+            SnackKind::MilkTea => "一人一口，珍珠留给你。",
+            SnackKind::StrawberryCake => "这颗草莓也分你一半。",
+            SnackKind::Watermelon => "一起啃西瓜，咔嚓。",
+        }
+        .to_string();
         cx.notify();
     }
 

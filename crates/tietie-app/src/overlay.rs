@@ -5,7 +5,7 @@
 //!   松手进入重力下落与 Q 弹着陆（单熊键盘模式下松手直接留在目标位置方便任意摆放）；
 //! - 左键轻点触发摸头冒爱心（连戳 5 次鼓嘴生气）；
 //! - 开启「单熊键盘」后切换正面打字序列帧并在正下方渲染 60% 实体机械键盘，实时跟随真实按键与手速流汗；
-//! - 右键呼出伴生面板。
+//! - 右键呼出快捷菜单。
 
 use std::time::{Duration, Instant};
 
@@ -19,12 +19,13 @@ use tietie_core::{
     TypingTier, WorkArea, ambient_line,
 };
 
-use crate::keyboard_ui::{KeyboardTheme, keyboard_metrics, render_mini_keyboard};
+use crate::keyboard_ui::{KeyboardCache, KeyboardTheme, desk_snack, keyboard_metrics};
 use crate::platform::{
     self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint,
     RawKeyboardMonitor,
 };
 use crate::sprites::SpriteCache;
+use crate::play;
 use crate::state::{self, AppState, ProximityAction};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
@@ -57,11 +58,13 @@ pub struct PetOverlayView {
     native_handle: Option<NativeWindowHandle>,
     sprites: SpriteCache,
     raw_keyboard: RawKeyboardMonitor,
+    keyboard: KeyboardCache,
     sim: PetSimulation,
     player: FramePlayer,
     pointer: PointerState,
     click_through: bool,
     paused_for_duo: bool,
+    hidden_for_phone: bool,
     typing_solo: bool,
     docked_host: Option<DockedWindowTarget>,
     solo_dock_offset_x: f32,
@@ -104,11 +107,13 @@ impl PetOverlayView {
             native_handle,
             sprites,
             raw_keyboard,
+            keyboard: KeyboardCache::default(),
             sim,
             player: FramePlayer::new("idle"),
             pointer: PointerState::Idle,
             click_through,
             paused_for_duo: false,
+            hidden_for_phone: false,
             typing_solo: false,
             docked_host: None,
             solo_dock_offset_x: 0.0,
@@ -159,6 +164,16 @@ impl PetOverlayView {
 
     pub fn is_sleeping(&self) -> bool {
         !self.typing_solo && self.sim.action == PetAction::Sleep
+    }
+
+    pub fn can_play(&self) -> bool {
+        matches!(self.pointer, PointerState::Idle)
+            && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall)
+            && !self.hidden_by_dock_occlusion
+    }
+
+    pub fn can_join_phone(&self) -> bool {
+        self.docked_host.is_none() && self.can_play()
     }
 
     pub fn set_click_through(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -583,9 +598,8 @@ impl PetOverlayView {
     }
 
     pub fn trigger_snack_reaction(&mut self, snack: SnackKind, cx: &mut Context<Self>) {
-        if !self.typing_solo {
-            self.sim.action = PetAction::Eat;
-            self.player.set_clip("eat");
+        if !self.typing_solo && self.sim.start_eating() {
+            self.player = FramePlayer::new(PetAction::Eat.clip_key());
         }
         self.sim.show_bubble(snack.reaction_line(self.kind), 2.8);
         cx.notify();
@@ -593,7 +607,7 @@ impl PetOverlayView {
 
     /// 响应伴生面板的「摸头互动」按钮（悬空拖拽或打字模式时不打断当前键盘态，仅弹气泡）。
     pub fn trigger_pat_reaction(&mut self, cx: &mut Context<Self>) {
-        if self.typing_solo || matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+        if self.typing_solo {
             let line = match self.kind {
                 BearKind::Yier => "边打字边摸头好开心~",
                 BearKind::Bubu => "收到贴贴能量！",
@@ -692,11 +706,23 @@ impl PetOverlayView {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.paused_for_duo {
+        if self.paused_for_duo || (self.kind == BearKind::Yier && cx.global::<AppState>().play.hiding()) {
             self.last_tick = Instant::now();
             return true;
         }
 
+        play::check_return(cx);
+        let share_phone = self.kind == BearKind::Bubu && cx.global::<AppState>().play.sharing_phone();
+        if self.hidden_for_phone != share_phone {
+            self.hidden_for_phone = share_phone;
+            if let Some(native) = self.native_handle {
+                platform::set_window_visible(native, !share_phone);
+            }
+        }
+        if share_phone {
+            self.last_tick = Instant::now();
+            return true;
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
@@ -846,6 +872,13 @@ impl PetOverlayView {
             return false;
         }
 
+        let games = &cx.global::<AppState>().play;
+        if (games.hiding() || games.breaks.scene(now).is_some())
+            && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall)
+        {
+            cx.notify();
+            return false;
+        }
         let outcome = self.sim.step(dt);
 
         // 待机时按主导性格偶尔冒出暖心本地气泡
@@ -916,8 +949,9 @@ impl PetOverlayView {
         false
     }
 
-    fn render_solo_typing(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.raw_keyboard.snapshot();
+    fn render_solo_typing(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let facing = cx.global::<AppState>().save.preferences.keyboard_facing;
+        let snap = self.raw_keyboard.snapshot(facing);
         let clip = self.sprites.clip(self.kind, snap.solo_clip);
         // 正面 Bongo Cat 趴键盘图严格保持原始正面朝向，确保画面左右爪与键盘左右半区 1:1 对应
         let frame_image = clip.frame(snap.solo_frame, Facing::Right);
@@ -928,7 +962,7 @@ impl PetOverlayView {
         let shadow_pad_b = (12.0 * self.pet_scale).round();
 
         let sprite_size = (150.0 * self.pet_scale).round();
-        // 256×256 帧中平直胸口截断线锁死在 y=236（距画布底边 20/256），精确贴合到奶白键盘上沿内 2px
+        // 256×256 帧的胸口截断线在 y=236，爪子略微越过桌沿。
         let press_squash = snap.solo_pulse.max(0.0);
         let sprite_w = sprite_size * (1.0 + 0.018 * press_squash);
         let sprite_h = sprite_size * (1.0 - 0.022 * press_squash);
@@ -943,7 +977,7 @@ impl PetOverlayView {
         };
         let kb_bottom = (shadow_pad_b - desk_recoil).max(2.0);
         let sprite_bottom = (kb_bottom + kb_m.total_height
-            - 2.0 * self.pet_scale
+            - 4.0 * self.pet_scale
             - torso_from_bottom
             - press_down
             + breath)
@@ -954,6 +988,21 @@ impl PetOverlayView {
             BearKind::Bubu => KeyboardTheme::Bubu,
         };
         let opacity = if self.click_through { 0.74 } else { 1.0 };
+
+        let games = &cx.global::<AppState>().play;
+        let costume = games.costume((self.sim.x + win_w * 0.5) * self.scale_factor, snap.paper_elapsed);
+        let message = games.hint().map(str::to_owned).or_else(|| self.sim.bubble.clone());
+        let bear = if let Some(pose) = costume {
+            play::figure(&self.sprites.play, self.kind, pose, 115.0 * self.pet_scale, false)
+        } else {
+            div().ml(px(lean_px)).w(px(sprite_w)).h(px(sprite_h))
+                .child(img(frame_image).size_full().object_fit(ObjectFit::Contain))
+        };
+        let bear_bottom = if costume.is_some() {
+            kb_bottom + kb_m.total_height - 3.0 * self.pet_scale
+        } else {
+            sprite_bottom
+        };
 
         let overlay_id = match self.kind {
             BearKind::Yier => "pet-overlay-yier",
@@ -968,7 +1017,6 @@ impl PetOverlayView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            // 下层：现代奶白 3D 迷你机械键盘（清晰单字符刻字 + 角色专属柔光余晖与涟漪星尘）
             .child(
                 div()
                     .absolute()
@@ -978,27 +1026,25 @@ impl PetOverlayView {
                     .opacity(opacity)
                     .flex()
                     .justify_center()
-                    .child(render_mini_keyboard(&snap, kb_w, true, theme)),
+                    .child(self.keyboard.element(&snap, kb_w, facing, theme, cx)),
             )
+            .children(desk_snack(
+                cx.global::<AppState>().desk_snack, &self.sprites, self.pet_scale,
+                kb_bottom + kb_m.total_height, snap.solo_pulse, opacity,
+            ))
             // 上层：Bongo Cat 趴键盘小熊（平直胸口紧贴键盘上沿，击键时朝按键方向自然微倾 + 弹性微压）
             .child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(sprite_bottom))
+                    .bottom(px(bear_bottom))
                     .opacity(opacity)
                     .flex()
                     .justify_center()
-                    .child(
-                        div()
-                            .ml(px(lean_px))
-                            .w(px(sprite_w))
-                            .h(px(sprite_h))
-                            .child(img(frame_image).size_full().object_fit(ObjectFit::Contain)),
-                    ),
+                    .child(bear),
             )
-            .when_some(self.sim.bubble.clone(), |root, text| {
+            .when_some(message, |root, text| {
                 root.child(
                     div()
                         .absolute()
@@ -1048,6 +1094,22 @@ impl Render for PetOverlayView {
         let bottom_lift = 2.0 + self.sim.bob_y;
 
         let sprite_opacity = if self.click_through { 0.72 } else { 1.0 };
+        let games = &cx.global::<AppState>().play;
+        let costume = if matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+            None
+        } else {
+            games.costume(self.sim.center_x() * self.scale_factor, None)
+        };
+        let bear = if let Some(pose) = costume {
+            let together = games.sharing_phone();
+            let height = win_size * if together { 0.59 } else { 0.63 };
+            play::figure(&self.sprites.play, self.kind, pose, height, together)
+                .mb(px(self.sim.config.floor_overlap)).opacity(sprite_opacity)
+        } else {
+            div().w(px(sprite_w)).h(px(sprite_h)).mb(px(bottom_lift)).ml(px(sway_margin))
+                .opacity(sprite_opacity).flex().items_end().justify_center()
+                .child(img(frame_image).size_full().object_fit(ObjectFit::Contain))
+        };
 
         let (paper_bg, paper_border, tail_left) = match self.kind {
             BearKind::Yier => (0xFFF5E9, 0xD5AF96, true),
@@ -1055,7 +1117,12 @@ impl Render for PetOverlayView {
         };
 
         let bubble_max_w = (win_size - 16.0).max(128.0);
-        let bubble_el = self.sim.bubble.as_ref().map(|text| {
+        let message = if games.hiding() {
+            games.hint()
+        } else {
+            self.sim.bubble.as_deref()
+        };
+        let bubble_el = message.map(|text| {
             let mut card = div()
                 .max_w(px(bubble_max_w))
                 .px(px(9.0))
@@ -1070,7 +1137,7 @@ impl Render for PetOverlayView {
                 .text_color(rgb(0x3C2922))
                 .line_clamp(2)
                 .shadow_sm()
-                .child(text.clone());
+                .child(text.to_owned());
 
             card = if tail_left {
                 card.rounded_bl(px(6.0))
@@ -1156,18 +1223,7 @@ impl Render for PetOverlayView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            .child(
-                div()
-                    .w(px(sprite_w))
-                    .h(px(sprite_h))
-                    .mb(px(bottom_lift))
-                    .ml(px(sway_margin))
-                    .opacity(sprite_opacity)
-                    .flex()
-                    .items_end()
-                    .justify_center()
-                    .child(img(frame_image).size_full().object_fit(ObjectFit::Contain)),
-            )
+            .child(bear)
             .when_some(bubble_el, |root, bubble| {
                 root.child(
                     div()

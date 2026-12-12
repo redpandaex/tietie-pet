@@ -5,6 +5,7 @@ mod duo_overlay;
 mod keyboard_ui;
 mod overlay;
 mod platform;
+mod play;
 mod quick_menu;
 mod sprites;
 mod state;

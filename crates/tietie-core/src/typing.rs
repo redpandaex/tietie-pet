@@ -40,6 +40,15 @@ impl TypingMode {
     }
 }
 
+/// 键位按实体键盘定义，只有显示和爪势需要转换到屏幕坐标。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardFacing {
+    #[default]
+    Bear,
+    Viewer,
+}
+
 /// 键盘水平分区（决定熊掌拍打左/右/偏内/偏外或双掌齐拍）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyZone {
@@ -65,6 +74,14 @@ pub enum PawPose {
 }
 
 impl PawPose {
+    fn mirrored(self) -> Self {
+        match self {
+            Self::LeftDown => Self::RightDown,
+            Self::RightDown => Self::LeftDown,
+            other => other,
+        }
+    }
+
     pub const fn frame_index(self) -> usize {
         match self {
             Self::Up => 0,
@@ -512,6 +529,9 @@ pub struct TypingSnapshot {
     pub duo_bubu_lean_x: f32,
     /// 敲击 Space / Enter 时的键盘微幅 Q 弹下沉反馈（0.0..=1.0）
     pub desk_recoil: f32,
+    /// 双熊空格碰爪时，爱心从冒出到消散的进度。
+    pub space_heart_progress: Option<f32>,
+    pub paper_elapsed: Option<f32>,
     pub paw_down: bool,
     pub press_pulse: f32,
     pub total_presses: u64,
@@ -542,6 +562,8 @@ impl Default for TypingSnapshot {
             duo_bubu_pulse: 0.0,
             duo_bubu_lean_x: 0.0,
             desk_recoil: 0.0,
+            space_heart_progress: None,
+            paper_elapsed: None,
             paw_down: false,
             press_pulse: 0.0,
             total_presses: 0,
@@ -644,6 +666,9 @@ pub struct TypingTracker {
     streak_started_at: Option<Instant>,
     last_press_at: Option<Instant>,
     last_recoil_at: Option<Instant>,
+    space_heart_at: Option<Instant>,
+    backspace_count: u8,
+    paper_at: Option<Instant>,
     tier: TypingTier,
     reached_sweat: bool,
     /// 连续输入达到该秒数后触发微汗（0 表示关闭流汗；默认 30 秒）。
@@ -666,6 +691,8 @@ impl TypingTracker {
     const GLOW_DECAY: Duration = Duration::from_millis(320);
     const RIPPLE_DURATION: Duration = Duration::from_millis(360);
     const MAX_RIPPLES: usize = 8;
+    const SPACE_HEART_DURATION: Duration = Duration::from_millis(680);
+    const SPACE_HEART_COOLDOWN: Duration = Duration::from_millis(240);
     /// 相邻两次击键间隔 ≤ 10s 视为同一次连续输入（思考/看文档/换行不会轻易重置计时）
     const STREAK_BREAK_GAP: Duration = Duration::from_secs(10);
     /// 停手超过 1.15s 回到自然待机
@@ -687,6 +714,9 @@ impl TypingTracker {
             streak_started_at: None,
             last_press_at: None,
             last_recoil_at: None,
+            space_heart_at: None,
+            backspace_count: 0,
+            paper_at: None,
             tier: TypingTier::Idle,
             reached_sweat: false,
             sweat_threshold_secs: Self::DEFAULT_SWEAT_THRESHOLD_SECS,
@@ -729,6 +759,9 @@ impl TypingTracker {
         self.streak_started_at = None;
         self.last_press_at = None;
         self.last_recoil_at = None;
+        self.space_heart_at = None;
+        self.backspace_count = 0;
+        self.paper_at = None;
         self.tier = TypingTier::Idle;
         self.reached_sweat = false;
         self.solo_paw.reset();
@@ -751,6 +784,14 @@ impl TypingTracker {
 
             // 首次按下立即触发；若为按住不放的系统连发（如长按 Backspace/方向键），每 115ms 节流拍击一次，避免小爪僵直不动
             let is_new_press = self.held_keys.insert(key);
+            if is_new_press
+                && key == KeyId::Space
+                && self.space_heart_at.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= Self::SPACE_HEART_COOLDOWN
+                })
+            {
+                self.space_heart_at = Some(now);
+            }
             let is_repeat_beat = !is_new_press
                 && self.repeat_tap_at.get(&key).is_none_or(|&prev| {
                     now.saturating_duration_since(prev) >= Self::HOLD_REPEAT_INTERVAL
@@ -759,6 +800,21 @@ impl TypingTracker {
 
             if is_new_press || is_repeat_beat {
                 self.repeat_tap_at.insert(key, now);
+                if key == KeyId::Backspace {
+                    if self.last_press_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) > Duration::from_millis(600)
+                    }) {
+                        self.backspace_count = 0;
+                    }
+                    self.backspace_count = self.backspace_count.saturating_add(1);
+                    if self.backspace_count == 4 && self.paper_at.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= Duration::from_secs(5)
+                    }) {
+                        self.paper_at = Some(now);
+                    }
+                } else {
+                    self.backspace_count = 0;
+                }
                 // 更新连续输入会话计时
                 let streak_broken = self
                     .last_press_at
@@ -953,7 +1009,7 @@ impl TypingTracker {
 
         self.tier = if self.reached_sweat {
             TypingTier::Sweat
-        } else if streak >= self.focus_threshold() {
+        } else if streak >= self.focus_threshold() || self.press_history.len() >= 15 {
             TypingTier::Fast
         } else {
             TypingTier::Normal
@@ -961,6 +1017,10 @@ impl TypingTracker {
     }
 
     pub fn snapshot(&mut self, now: Instant) -> TypingSnapshot {
+        self.snapshot_for(now, KeyboardFacing::Viewer)
+    }
+
+    pub fn snapshot_for(&mut self, now: Instant, facing: KeyboardFacing) -> TypingSnapshot {
         self.update_state(now);
 
         let kps = self.press_history.len() as f32 / Self::WINDOW_SECS;
@@ -983,11 +1043,18 @@ impl TypingTracker {
             .iter()
             .any(|k| k.is_right_side() || *k == KeyId::Space);
 
-        let (solo_pose, solo_pulse, solo_lean_x) = self.solo_paw.evaluate(any_held, now);
-        let (yier_pose, yier_pulse, yier_lean_x) =
-            self.duo_yier_paw.evaluate(left_or_space_held, now);
-        let (bubu_pose, bubu_pulse, bubu_lean_x) =
-            self.duo_bubu_paw.evaluate(right_or_space_held, now);
+        let solo = self.solo_paw.evaluate(any_held, now);
+        let left = self.duo_yier_paw.evaluate(left_or_space_held, now);
+        let right = self.duo_bubu_paw.evaluate(right_or_space_held, now);
+        // 桌上转半圈后，物理右半区来到画面左侧。一二始终在画面左边。
+        let mirror = |(pose, pulse, lean): (PawPose, f32, f32)| (pose.mirrored(), pulse, -lean);
+        let (solo, yier, bubu) = match facing {
+            KeyboardFacing::Viewer => (solo, left, right),
+            KeyboardFacing::Bear => (mirror(solo), mirror(right), mirror(left)),
+        };
+        let (solo_pose, solo_pulse, solo_lean_x) = solo;
+        let (yier_pose, yier_pulse, yier_lean_x) = yier;
+        let (bubu_pose, bubu_pulse, bubu_lean_x) = bubu;
 
         let sweat_progress = if let Some(sweat_at) = self.sweat_threshold() {
             (continuous_secs / sweat_at.as_secs_f32().max(1.0)).clamp(0.0, 1.0)
@@ -1003,6 +1070,10 @@ impl TypingTracker {
             })
             .unwrap_or(0.0);
 
+        let space_heart_progress = self.space_heart_at
+            .map(|at| now.saturating_duration_since(at))
+            .filter(|elapsed| *elapsed < Self::SPACE_HEART_DURATION)
+            .map(|elapsed| elapsed.as_secs_f32() / Self::SPACE_HEART_DURATION.as_secs_f32());
         let (solo_clip, solo_frame) = Self::frame_for_tier(self.tier, solo_pose);
         let (duo_yier_clip, duo_yier_frame) = Self::frame_for_tier(self.tier, yier_pose);
         let (duo_bubu_clip, duo_bubu_frame) = Self::frame_for_tier(self.tier, bubu_pose);
@@ -1072,6 +1143,10 @@ impl TypingTracker {
             duo_bubu_pulse: bubu_pulse,
             duo_bubu_lean_x: bubu_lean_x,
             desk_recoil,
+            space_heart_progress,
+            paper_elapsed: self.paper_at
+                .map(|at| now.saturating_duration_since(at).as_secs_f32())
+                .filter(|age| *age < 1.5),
             paw_down: solo_pose.is_down(),
             press_pulse: solo_pulse,
             total_presses: self.total_presses,
@@ -1182,6 +1257,69 @@ mod tests {
         let idle_snap = tracker.snapshot(t_off + Duration::from_secs(11));
         assert_eq!(idle_snap.tier, TypingTier::Idle);
         assert_eq!(idle_snap.continuous_secs, 0.0);
+    }
+
+    #[test]
+    fn four_consecutive_backspaces_make_one_paper_ball() {
+        let mut tracker = TypingTracker::new();
+        let start = Instant::now();
+        for (i, key) in [KeyId::Backspace, KeyId::Backspace, KeyId::A, KeyId::Backspace,
+            KeyId::Backspace, KeyId::Backspace, KeyId::Backspace].into_iter().enumerate() {
+            let time = start + Duration::from_millis(i as u64 * 160);
+            tracker.record_key_event(key, true, time);
+            tracker.record_key_event(key, false, time);
+            assert_eq!(tracker.snapshot(time).paper_elapsed.is_some(), i == 6);
+        }
+        assert!(tracker.snapshot(start + Duration::from_secs(3)).paper_elapsed.is_none());
+        tracker.reset();
+        assert!(tracker.snapshot(start).paper_elapsed.is_none());
+    }
+
+    #[test]
+    fn space_heart_ignores_repeats_and_resets_after_a_break() {
+        let mut tracker = TypingTracker::new();
+        let start = Instant::now();
+        let tap = |tracker: &mut TypingTracker, now| {
+            tracker.record_key_event(KeyId::Space, false, now);
+            tracker.record_key_event(KeyId::Space, true, now);
+            tracker.snapshot(now).space_heart_progress
+        };
+        assert_eq!(tap(&mut tracker, start), Some(0.0));
+        assert!(tap(&mut tracker, start + Duration::from_millis(100)).unwrap() > 0.1);
+        let held = start + Duration::from_millis(300);
+        tracker.record_key_event(KeyId::Space, true, held);
+        assert!(tracker.snapshot(held).space_heart_progress.unwrap() > 0.4);
+        assert_eq!(tap(&mut tracker, held), Some(0.0));
+        let end = held + TypingTracker::SPACE_HEART_DURATION;
+        tracker.record_key_event(KeyId::Space, true, end);
+        assert_eq!(tracker.snapshot(end).space_heart_progress, None);
+        assert_eq!(tap(&mut tracker, end), Some(0.0));
+        tracker.reset();
+        assert_eq!(tracker.snapshot(end).space_heart_progress, None);
+    }
+
+    #[test]
+    fn rotating_keyboard_moves_the_paws_and_lean_but_keeps_the_pressed_key() {
+        for (key, solo, yier, bubu) in [
+            (KeyId::A, 1, 0, 1),
+            (KeyId::F, 1, 0, 2),
+            (KeyId::J, 2, 1, 0),
+            (KeyId::L, 2, 2, 0),
+            (KeyId::Space, 3, 1, 2),
+        ] {
+            let mut tracker = TypingTracker::new();
+            let now = Instant::now();
+            tracker.record_key_event(key, true, now);
+            let viewer = tracker.snapshot(now);
+            let bear = tracker.snapshot_for(now, KeyboardFacing::Bear);
+            assert_eq!((bear.solo_frame, bear.duo_yier_frame, bear.duo_bubu_frame), (solo, yier, bubu));
+            assert_eq!(bear.solo_lean_x, -viewer.solo_lean_x);
+            assert_eq!(bear.duo_yier_lean_x, -viewer.duo_bubu_lean_x);
+            assert_eq!(bear.duo_bubu_pulse, viewer.duo_yier_pulse);
+            assert!(bear.held_keys.contains(&key));
+            assert_eq!(bear.ripples[0].key, key);
+            assert_eq!(tracker.snapshot(now).solo_frame, viewer.solo_frame);
+        }
     }
 
     #[test]

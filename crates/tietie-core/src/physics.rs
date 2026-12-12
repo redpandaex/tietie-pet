@@ -108,6 +108,7 @@ pub struct PetSimulation {
     next_decision_at: f32,
     recent_pokes: u8,
     since_last_poke: f32,
+    next_pat_line: usize,
     rng_state: u32,
 }
 
@@ -150,6 +151,7 @@ impl PetSimulation {
             next_decision_at: 2.2,
             recent_pokes: 0,
             since_last_poke: 10.0,
+            next_pat_line: 0,
             rng_state: seed,
         };
         sim.next_decision_at = 1.6 + sim.next_unit_f32() * 1.8;
@@ -325,6 +327,11 @@ impl PetSimulation {
 
     /// 轻点摸头 / 连续戳互动。
     pub fn on_pat(&mut self) {
+        if matches!(self.action, PetAction::Drag | PetAction::Fall) {
+            self.show_bubble("等我脚脚着地~", 1.6);
+            return;
+        }
+        let was_asleep = self.action == PetAction::Sleep;
         if self.since_last_poke <= 1.2 {
             self.recent_pokes = self.recent_pokes.saturating_add(1);
         } else {
@@ -347,12 +354,32 @@ impl PetSimulation {
             self.set_action(PetAction::Happy);
             self.scale_x = 1.09;
             self.scale_y = 0.92;
-            let line = match self.kind {
-                BearKind::Yier => "嘿嘿，摸头好舒服~",
-                BearKind::Bubu => "收到贴贴能量！",
+            let line = if was_asleep {
+                match self.kind {
+                    BearKind::Yier => "唔……再眯一小会儿。",
+                    BearKind::Bubu => "醒啦，给你挪个位置。",
+                }
+            } else {
+                let lines = match self.kind {
+                    BearKind::Yier => ["嘿嘿，再摸一下嘛。", "耳朵痒痒的~", "把脸也给你蹭蹭。"],
+                    BearKind::Bubu => ["往这边靠一点。", "这只爪爪借你牵。", "给你留了块小饼干。"],
+                };
+                let line = lines[self.next_pat_line];
+                self.next_pat_line = (self.next_pat_line + 1) % lines.len();
+                line
             };
             self.show_bubble(line, 2.2);
         }
+    }
+
+    /// 每次投喂都从头播放进食。悬空时继续拖拽或落地，仅由浮窗显示回应。
+    pub fn start_eating(&mut self) -> bool {
+        if matches!(self.action, PetAction::Drag | PetAction::Fall) {
+            return false;
+        }
+        self.vx = 0.0;
+        self.set_action(PetAction::Eat);
+        true
     }
 
     /// 触发短时双熊贴贴动作（Phase 0 预览，Phase 1 完整接入距离判定与专属双人帧）。
@@ -666,6 +693,69 @@ mod tests {
         }
         sim.on_pat();
         assert_eq!(sim.action, PetAction::Angry);
+    }
+
+    #[test]
+    fn waking_and_regular_pats_have_distinct_reactions() {
+        let mut wake_lines = Vec::new();
+        for kind in [BearKind::Yier, BearKind::Bubu] {
+            let mut sim =
+                PetSimulation::new(kind, WorkArea::default(), 400.0, PetConfig::default());
+            sim.set_action(PetAction::Sleep);
+            sim.on_pat();
+            assert_eq!(sim.action, PetAction::Happy);
+            let wake_line = sim.bubble.clone().unwrap();
+            sim.on_pat();
+            let first = sim.bubble.clone().unwrap();
+            sim.on_pat();
+            assert_ne!(sim.bubble.as_deref(), Some(first.as_str()));
+            assert_ne!(first, wake_line);
+            wake_lines.push(wake_line);
+        }
+        assert_ne!(wake_lines[0], wake_lines[1]);
+    }
+
+    #[test]
+    fn feeding_restarts_a_full_eating_cycle() {
+        let mut sim = PetSimulation::new(
+            BearKind::Yier,
+            WorkArea::default(),
+            400.0,
+            PetConfig::default(),
+        );
+        sim.state_elapsed = 8.0;
+        for _ in 0..2 {
+            assert!(sim.start_eating());
+            for _ in 0..50 {
+                sim.step(0.05);
+            }
+            assert_eq!(sim.action, PetAction::Eat);
+        }
+        for _ in 0..4 {
+            sim.step(0.05);
+        }
+        assert_eq!(sim.action, PetAction::Idle);
+    }
+
+    #[test]
+    fn interactions_leave_drag_and_fall_in_motion() {
+        let mut sim = PetSimulation::new(
+            BearKind::Bubu,
+            WorkArea::default(),
+            400.0,
+            PetConfig::default(),
+        );
+        sim.begin_drag();
+        sim.update_drag(480.0, 200.0, 0.016);
+        let velocity = (sim.vx, sim.vy);
+        assert!(!sim.start_eating());
+        sim.on_pat();
+        assert_eq!(sim.action, PetAction::Drag);
+        sim.end_drag();
+        assert!(!sim.start_eating());
+        sim.on_pat();
+        assert_eq!(sim.action, PetAction::Fall);
+        assert_eq!((sim.vx, sim.vy), velocity);
     }
 
     #[test]

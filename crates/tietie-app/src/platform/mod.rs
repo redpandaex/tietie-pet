@@ -10,6 +10,23 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use raw_keyboard::RawKeyboardMonitor;
 #[cfg(target_os = "windows")]
+pub use windows::{find_hiding_window, idle_duration, local_hour};
+
+#[cfg(not(target_os = "windows"))]
+pub fn idle_duration() -> Option<std::time::Duration> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn local_hour() -> u16 {
+    12
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn find_hiding_window(_fraction: f32, _headroom: f32) -> Option<DockedWindowTarget> {
+    None
+}
+#[cfg(target_os = "windows")]
 use windows as imp;
 
 #[cfg(not(target_os = "windows"))]
@@ -26,7 +43,7 @@ impl RawKeyboardMonitor {
 
     pub fn set_sweat_threshold_secs(&self, _secs: u32) {}
 
-    pub fn snapshot(&self) -> tietie_core::TypingSnapshot {
+    pub fn snapshot(&self, _facing: tietie_core::KeyboardFacing) -> tietie_core::TypingSnapshot {
         tietie_core::TypingSnapshot::default()
     }
 }
@@ -94,6 +111,17 @@ pub fn extract_native_handle(window: &gpui::Window) -> Option<NativeWindowHandle
 #[cfg(not(target_os = "windows"))]
 pub fn extract_native_handle(_window: &gpui::Window) -> Option<NativeWindowHandle> {
     None
+}
+
+/// GPUI-CE 0.3.0 的 Windows 激活路径会模拟 Alt，优先请求正常的前台切换。
+pub fn activate_control_window(window: &mut gpui::Window) {
+    #[cfg(target_os = "windows")]
+    if let Some(handle) = extract_native_handle(window)
+        && imp::try_activate_control_window(handle)
+    {
+        return;
+    }
+    window.activate();
 }
 
 #[cfg(target_os = "windows")]

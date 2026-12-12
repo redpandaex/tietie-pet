@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tietie_core::{DisplayMode, GrowthProfile, TypingMode};
+use tietie_core::{DisplayMode, GrowthProfile, KeyboardFacing, TypingMode};
 
 /// 用户桌面体验偏好。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,6 +19,9 @@ pub struct PetPreferences {
     /// 键盘同步打字模式（关闭 / 单熊独立键盘 / 双熊共用键盘）。
     #[serde(default)]
     pub typing_mode: TypingMode,
+    /// 原存档没有朝向时，键盘默认面向正对屏幕的小熊。
+    #[serde(default)]
+    pub keyboard_facing: KeyboardFacing,
     /// 连续打字触发微汗的时长（秒；0 表示关闭流汗，默认 30）。
     #[serde(default = "default_typing_sweat_secs")]
     pub typing_sweat_secs: u32,
@@ -47,6 +50,7 @@ impl Default for PetPreferences {
             water_reminder_mins: default_water_reminder_mins(),
             pomodoro_mins: default_pomodoro_mins(),
             typing_mode: TypingMode::Off,
+            keyboard_facing: KeyboardFacing::default(),
             typing_sweat_secs: default_typing_sweat_secs(),
         }
     }
@@ -87,5 +91,24 @@ impl Default for SaveState {
             preferences: PetPreferences::default(),
             unlocked_props: vec!["milk_tea".to_string()],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_saves_use_bear_facing_and_remember_a_later_switch() {
+        let mut json = serde_json::to_value(SaveState::default()).unwrap();
+        json["preferences"]
+            .as_object_mut()
+            .unwrap()
+            .remove("keyboard_facing");
+        let mut state: SaveState = serde_json::from_value(json).unwrap();
+        assert_eq!(state.preferences.keyboard_facing, KeyboardFacing::Bear);
+        state.preferences.keyboard_facing = KeyboardFacing::Viewer;
+        let saved = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<SaveState>(&saved).unwrap(), state);
     }
 }

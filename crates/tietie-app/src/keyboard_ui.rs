@@ -1,85 +1,170 @@
-//! 现代可爱 3D 奶白客制化 60% 实体机械键盘组件（纯视觉零冗余文字）。
-//!
-//! 视觉与交互设计：
-//! - 奶油云朵白 + 暖燕麦立体机身（圆润 Squircle 圆角、底部 3D 厚度托盘、柔和悬浮投影、微凹定位板）；
-//! - 双层 3D 键帽（侧裙底座 + 亮面顶盖），草莓粉 `Esc` 与蜜桃粉 `Enter` 马卡龙点缀；
-//! - 顶部极简 2.5px 柔光状态呼吸灯丝（无任何说明文字，35s+ 专注亮暖光、60s+ 微汗泛淡蓝清透微光）；
-//! - 60 FPS 真实键帽下沉行程 + 320ms 平滑渐隐背光余晖 + 精确键心柔光涟漪环与漂浮星尘光点；
-//! - 特殊功能键全部采用纯几何极简符号，彻底杜绝 Windows 缺字方块 `▯` 与极小字体裁切。
+//! 小熊的奶油键盘。键帽和涟漪共用键槽坐标，待机时复用 GPUI 子视图。
 
+use crate::sprites::SpriteCache;
+use crate::state::AppState;
 use gpui::{
-    BoxShadow, FontWeight, IntoElement, Rgba, div, linear_color_stop, linear_gradient, prelude::*,
-    px, rgb, rgba,
+    App, BoxShadow, Context, Entity, FontWeight, IntoElement, ObjectFit, Rgba, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
 };
+use std::time::Instant;
 use tietie_core::{
-    KEYBOARD_ROWS, KeyId, KeySpec, TypingSnapshot, TypingTier, key_layout_pos,
+    KEYBOARD_ROWS, KeyId, KeySpec, KeyboardFacing, SnackKind, TypingSnapshot, TypingTier,
+    key_layout_pos,
 };
 
-/// 键盘柔和背光主题（按角色区分暖粉 / 暖杏，双熊共用分区亮灯）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardTheme {
-    /// 一二：草莓蜜桃暖粉光
     Yier,
-    /// 布布：焦糖蜂蜜暖杏光
     Bubu,
-    /// 双熊共用：左半区草莓粉光 + 右半区蜂蜜杏光 + 空格粉杏柔光
     DuoShared,
 }
 
-/// 键盘精确像素几何度量，供浮窗将小熊平直胸口底边严丝合缝对齐到键盘上沿。
-#[derive(Debug, Clone, Copy)]
-pub struct KeyboardMetrics {
-    pub width: f32,
-    pub total_height: f32,
-    pub outer_pad_x: f32,
-    pub outer_pad_top: f32,
-    pub outer_pad_bottom: f32,
-    pub plate_pad: f32,
-    pub gap: f32,
-    pub key_h: f32,
-    pub lip_h: f32,
-    pub status_bar_h: f32,
-    pub status_gap: f32,
+#[derive(Default)]
+pub struct KeyboardCache {
+    idle: Option<Entity<IdleKeyboard>>,
 }
 
-pub fn keyboard_metrics(width_px: f32) -> KeyboardMetrics {
-    let wide = width_px >= 235.0;
-    let outer_pad_x = if wide {
-        (width_px * 0.028).clamp(7.0, 10.0)
-    } else {
-        (width_px * 0.025).clamp(3.8, 6.0)
-    };
-    let outer_pad_top = if wide { 6.5 } else { 4.5 };
-    let outer_pad_bottom = if wide { 7.5 } else { 5.5 };
-    let plate_pad = if wide {
-        3.0
-    } else {
-        (width_px * 0.0095).clamp(1.5, 2.2)
-    };
-    let gap = if wide {
-        2.4
-    } else {
-        (width_px * 0.0075).clamp(1.1, 1.8)
-    };
-    let key_h = if wide {
-        (width_px * 0.058).clamp(14.5, 21.0)
-    } else {
-        (width_px * 0.062).clamp(10.0, 14.5)
-    };
-    let lip_h = if wide { 3.5 } else { 2.5 };
-    let status_bar_h = if wide { 2.5 } else { 2.0 };
-    let status_gap = if wide { 4.5 } else { 3.0 };
+#[derive(PartialEq)]
+struct IdleKeyboard {
+    width: f32,
+    theme: KeyboardTheme,
+    facing: KeyboardFacing,
+    caps_lock_on: bool,
+    sweat_progress: f32,
+    focus: Option<FocusLight>,
+}
 
-    let plate_h = plate_pad * 2.0 + key_h * 5.0 + gap * 4.0;
-    let deck_h = outer_pad_top + status_bar_h + status_gap + plate_h + outer_pad_bottom + 2.0;
-    let total_height = deck_h + lip_h;
+#[derive(Clone, Copy, PartialEq)]
+struct FocusLight {
+    remaining: f32,
+    running: bool,
+}
 
+impl FocusLight {
+    fn from_timer(seconds: u32, minutes: u32, running: bool) -> Option<Self> {
+        let total = minutes.max(1) * 60;
+        if !running && seconds >= total {
+            return None;
+        }
+        Some(Self {
+            remaining: (seconds as f32 / total as f32).clamp(0.0, 1.0),
+            running,
+        })
+    }
+}
+
+impl Render for IdleKeyboard {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let snap = TypingSnapshot {
+            caps_lock_on: self.caps_lock_on,
+            sweat_progress: self.sweat_progress,
+            ..Default::default()
+        };
+        render_mini_keyboard(&snap, self.width, self.facing, self.theme, self.focus)
+    }
+}
+
+impl KeyboardCache {
+    /// 呼吸、气泡和点心有自己的动画，键帽静止时交给 GPUI 保留上一帧的子视图。
+    pub fn element(
+        &mut self,
+        snap: &TypingSnapshot,
+        width: f32,
+        facing: KeyboardFacing,
+        theme: KeyboardTheme,
+        cx: &mut App,
+    ) -> gpui::AnyElement {
+        let app = cx.global::<AppState>();
+        let focus = FocusLight::from_timer(
+            app.reminders.pomodoro_remaining_secs,
+            app.save.preferences.pomodoro_mins,
+            app.reminders.pomodoro_running,
+        );
+        if snap.tier != TypingTier::Idle || !snap.key_glow.is_empty() || !snap.ripples.is_empty() {
+            return render_mini_keyboard(snap, width, facing, theme, focus).into_any_element();
+        }
+        let idle = IdleKeyboard {
+            width,
+            theme,
+            facing,
+            caps_lock_on: snap.caps_lock_on,
+            sweat_progress: snap.sweat_progress,
+            focus,
+        };
+        if let Some(view) = &self.idle
+            && view.read(cx) == &idle
+        {
+            return view.clone().into_any_element();
+        }
+        let view = cx.new(|_| idle);
+        self.idle = Some(view.clone());
+        view.into_any_element()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct KeyboardMetrics {
+    width: f32,
+    pub total_height: f32,
+    outer_pad_x: f32,
+    outer_pad_top: f32,
+    outer_pad_bottom: f32,
+    plate_h: f32,
+    plate_pad: f32,
+    gap: f32,
+    key_h: f32,
+    lip_h: f32,
+    status_bar_h: f32,
+    status_gap: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeySlot {
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+impl KeyboardMetrics {
+    /// 远端稍窄。每一行都是 15 个标准键宽，宽键占用的内部间隙也计入键帽。
+    fn slot(self, facing: KeyboardFacing, row: usize, start_u: f32, width_u: f32) -> KeySlot {
+        let (row, start_u) = match facing {
+            KeyboardFacing::Bear => (KEYBOARD_ROWS.len() - 1 - row, 15.0 - start_u - width_u),
+            KeyboardFacing::Viewer => (row, start_u),
+        };
+        // 机身、上盖、定位板各有一圈 1px 边框。
+        let inner = self.width - 2.0 * (3.0 + self.outer_pad_x + self.plate_pad);
+        let inset = inner * (1.0 - row as f32 / (KEYBOARD_ROWS.len() - 1) as f32) * 0.023;
+        let pitch = (inner - 2.0 * inset + self.gap) / 15.0;
+        KeySlot {
+            x: self.plate_pad + inset + start_u * pitch,
+            y: self.plate_pad + row as f32 * (self.key_h + self.gap),
+            w: width_u * pitch - self.gap,
+        }
+    }
+}
+
+pub fn keyboard_metrics(width: f32) -> KeyboardMetrics {
+    let outer_pad_x = width * 0.023;
+    let outer_pad_top = width * 0.012;
+    let outer_pad_bottom = width * 0.015;
+    let plate_pad = width * 0.009;
+    let gap = width * 0.008;
+    let key_h = width * 0.057;
+    let lip_h = width * 0.012;
+    let status_bar_h = width * 0.0085;
+    let status_gap = width * 0.013;
+    let rows = KEYBOARD_ROWS.len() as f32;
+    let plate_h = 2.0 * (1.0 + plate_pad) + key_h * rows + gap * (rows - 1.0);
+    let total_height =
+        4.0 + outer_pad_top + plate_h + status_gap + status_bar_h + outer_pad_bottom + lip_h;
     KeyboardMetrics {
-        width: width_px,
+        width,
         total_height,
         outer_pad_x,
         outer_pad_top,
         outer_pad_bottom,
+        plate_h,
         plate_pad,
         gap,
         key_h,
@@ -87,6 +172,51 @@ pub fn keyboard_metrics(width_px: f32) -> KeyboardMetrics {
         status_bar_h,
         status_gap,
     }
+}
+
+/// 最后一次投喂的点心短暂摆在桌边，敲键时随爪子的按压脉冲轻弹。
+pub fn desk_snack(
+    treat: Option<(SnackKind, Instant)>,
+    sprites: &SpriteCache,
+    scale: f32,
+    desk_top: f32,
+    pulse: f32,
+    opacity: f32,
+) -> Option<impl IntoElement> {
+    let (snack, placed_at) = treat?;
+    let age = placed_at.elapsed().as_secs_f32();
+    if age >= 12.0 {
+        return None;
+    }
+    let appear = (age / 0.22).min(1.0);
+    let fade = ((12.0 - age) / 0.5).min(1.0);
+    let lift = (appear * std::f32::consts::PI).sin() * 5.0 + pulse.max(0.0) * 3.0;
+    Some(
+        div()
+            .absolute()
+            .right(px(15.0 * scale))
+            .bottom(px(desk_top - 2.0 * scale))
+            .w(px(34.0 * scale))
+            .h(px(40.0 * scale))
+            .opacity(opacity * appear * fade)
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(4.0 * scale))
+                    .w(px(26.0 * scale))
+                    .h(px(4.0 * scale))
+                    .rounded_full()
+                    .bg(rgba(0x7D4B3730)),
+            )
+            .child(
+                img(sprites.snack(snack))
+                    .absolute()
+                    .bottom(px(lift * scale))
+                    .size(px(34.0 * scale))
+                    .object_fit(ObjectFit::Contain),
+            ),
+    )
 }
 
 // 现代奶油甜品客制化键盘基础色板
@@ -115,9 +245,9 @@ const ENTER_FACE: u32 = 0xFFE6D9;
 const ENTER_SKIRT: u32 = 0xE6B8A3;
 const ENTER_GLYPH: u32 = 0xBF6E52;
 
-const SPACE_FACE: u32 = 0xFFFDF9;
-const SPACE_SKIRT: u32 = 0xE1D3C6;
-const SPACE_BAR_MARK: u32 = 0xD7C3B2;
+const SPACE_FACE: u32 = 0xFFE1DE;
+const SPACE_SKIRT: u32 = 0xE4ACA6;
+const SPACE_BAR_MARK: u32 = 0xBC665F;
 
 // 主题柔光高亮色（按压 100% 时的顶盖 / 侧裙 / 光晕）
 const YIER_GLOW_FACE: u32 = 0xFF8FA6;
@@ -135,24 +265,20 @@ const SPACE_GLOW_HALO: u32 = 0xFFA68A;
 const SWEAT_COOL_TINT: u32 = 0x8ACDF7;
 
 /// 渲染现代可爱 3D 奶白 60% 机械键盘（含背光余晖与点击涟漪/星点特效，无任何文字条）。
-pub fn render_mini_keyboard(
+fn render_mini_keyboard(
     snapshot: &TypingSnapshot,
     width_px: f32,
-    show_legends: bool,
+    facing: KeyboardFacing,
     theme: KeyboardTheme,
-) -> impl IntoElement {
+    focus: Option<FocusLight>,
+) -> gpui::Div {
     let m = keyboard_metrics(width_px);
     let wide = width_px >= 235.0;
     let outer_radius = if wide { 14.0 } else { 10.5 };
     let plate_radius = if wide { 8.5 } else { 6.5 };
-    let plate_inner_w = (m.width - m.outer_pad_x * 2.0 - 2.0 - m.plate_pad * 2.0).max(80.0);
-    let legend_px = if wide {
-        (m.key_h * 0.44).clamp(7.0, 9.0)
-    } else {
-        (m.key_h * 0.50).clamp(5.6, 7.6)
-    };
+    let legend_px = (m.key_h * 0.59).clamp(5.8, 12.0);
 
-    // 顶部极简 2.5px 柔光状态灯丝（随连续打字预热进度平滑伸长并渐变为清透微汗淡蓝，零文字）
+    // 灯条放在前沿，给熊爪留出拍键的位置。
     let base_warm_led = match theme {
         KeyboardTheme::Yier => 0xFF8AA2,
         KeyboardTheme::Bubu => 0xF59F58,
@@ -174,23 +300,49 @@ pub fn render_mini_keyboard(
         TypingTier::Cooldown => (0xA9DBFA, 0.36, 0.30),
     };
 
+    // 专注时用同一根灯条显示剩余时间，暂停时冻结并变成浅棕色。
+    let lamp = if let Some(focus) = focus {
+        let rail_w = (m.width * 0.6).round();
+        div()
+            .w(px(rail_w))
+            .h(px(m.status_bar_h))
+            .rounded_full()
+            .bg(rgb(0xE1D4C8))
+            .child(
+                div()
+                    .h_full()
+                    .w(px((rail_w * focus.remaining).max(1.0)))
+                    .rounded_full()
+                    .bg(rgb(if focus.running { 0xEC846E } else { 0xAC8D79 })),
+            )
+    } else {
+        div()
+            .w(px((m.width * led_w_ratio).round()))
+            .h(px(m.status_bar_h))
+            .rounded_full()
+            .bg(rgb(led_color))
+            .when(led_glow_alpha > 0.01, |bar| {
+                bar.shadow(vec![
+                    BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(led_color, led_glow_alpha))
+                        .blur_radius(px(6.0))
+                        .spread_radius(px(0.5)),
+                ])
+            })
+    };
+
     // 构建按键点击柔光涟漪 & 漂浮星尘覆盖层（空格/回车增强清脆闪耀感）
     let mut fx_elements = Vec::new();
     for ripple in &snapshot.ripples {
-        if let Some((row_idx, col_idx, start_u, width_u)) = key_layout_pos(ripple.key) {
-            let row_len = KEYBOARD_ROWS[row_idx].len();
-            let row_usable_w =
-                (plate_inner_w - m.gap * (row_len.saturating_sub(1) as f32)).max(60.0);
-            let unit_px = row_usable_w / 15.0;
-
-            let cx = m.plate_pad + col_idx as f32 * m.gap + (start_u + width_u * 0.5) * unit_px;
-            let cy = m.plate_pad + row_idx as f32 * (m.key_h + m.gap) + m.key_h * 0.5;
+        if let Some((row_idx, _, start_u, width_u)) = key_layout_pos(ripple.key) {
+            let slot = m.slot(facing, row_idx, start_u, width_u);
+            let cx = slot.x + slot.w * 0.5;
+            let cy = slot.y + m.key_h * 0.5;
 
             let p = ripple.progress.clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - p).powi(3);
             let fade = (1.0 - p).powi(2);
 
-            let (_, _, base_halo) = key_glow_palette(ripple.key, theme, snapshot.tier);
+            let (_, _, base_halo) = key_glow_palette(ripple.key, theme, snapshot.tier, facing);
             let accent_boost = if matches!(ripple.key, KeyId::Space | KeyId::Enter) {
                 1.24
             } else {
@@ -294,31 +446,12 @@ pub fn render_mini_keyboard(
                 .flex_col()
                 .items_center()
                 .gap(px(m.status_gap))
-                // 顶部极简 2.5px 状态呼吸光丝（无任何文字）
-                .child(
-                    div()
-                        .w(px((m.width * led_w_ratio).round()))
-                        .h(px(m.status_bar_h))
-                        .rounded_full()
-                        .bg(rgb(led_color))
-                        .when(led_glow_alpha > 0.01, |bar| {
-                            bar.shadow(vec![
-                                BoxShadow::new(
-                                    px(0.0),
-                                    px(0.0),
-                                    rgb_with_alpha(led_color, led_glow_alpha),
-                                )
-                                .blur_radius(px(6.0))
-                                .spread_radius(px(0.5)),
-                            ])
-                        }),
-                )
                 // 内凹定位板 + 5 行 60% 3D 键帽 + 点击微光波纹覆盖层
                 .child(
                     div()
                         .w_full()
                         .relative()
-                        .p(px(m.plate_pad))
+                        .h(px(m.plate_h))
                         .rounded(px(plate_radius))
                         .rounded_smoothing(0.5)
                         .bg(rgb(PLATE_BG))
@@ -329,74 +462,52 @@ pub fn render_mini_keyboard(
                                 .blur_radius(px(2.5))
                                 .inset(),
                         ])
-                        .flex()
-                        .flex_col()
-                        .gap(px(m.gap))
-                        .children(KEYBOARD_ROWS.into_iter().map(|row| {
-                            let key_count = row.len();
-                            let usable_w = (plate_inner_w
-                                - m.gap * (key_count.saturating_sub(1) as f32))
-                                .max(60.0);
-                            let unit_px = usable_w / 15.0;
-
-                            div()
-                                .w_full()
-                                .h(px(m.key_h))
-                                .flex()
-                                .items_center()
-                                .gap(px(m.gap))
-                                .children(row.iter().enumerate().map(|(col_idx, spec)| {
-                                    let held = snapshot.held_keys.contains(&spec.id);
-                                    let glow = snapshot
-                                        .key_glow
-                                        .get(&spec.id)
+                        .children(KEYBOARD_ROWS.iter().enumerate().flat_map(|(row_idx, row)| {
+                            let mut start_u = 0.0;
+                            row.iter().enumerate().map(move |(col_idx, spec)| {
+                                let slot = m.slot(facing, row_idx, start_u, spec.width_units);
+                                start_u += spec.width_units;
+                                let glow_at = |i: usize| {
+                                    row.get(i)
+                                        .and_then(|key| snapshot.key_glow.get(&key.id))
                                         .copied()
-                                        .unwrap_or(0.0);
-                                    // 左右紧邻键帽产生 18% 柔和背光漫反射，还原透光奶白客制化轴体质感
-                                    let left_neighbor = col_idx
-                                        .checked_sub(1)
-                                        .and_then(|i| snapshot.key_glow.get(&row[i].id).copied())
-                                        .unwrap_or(0.0);
-                                    let right_neighbor = row
-                                        .get(col_idx + 1)
-                                        .and_then(|s| snapshot.key_glow.get(&s.id).copied())
-                                        .unwrap_or(0.0);
-                                    let ambient_bleed = left_neighbor.max(right_neighbor) * 0.18;
-                                    render_keycap(
-                                        spec,
-                                        unit_px,
-                                        m.key_h,
-                                        legend_px,
-                                        show_legends,
-                                        held,
-                                        glow,
-                                        ambient_bleed,
-                                        snapshot.caps_lock_on,
-                                        theme,
-                                        snapshot.tier,
-                                    )
-                                }))
+                                        .unwrap_or(0.0)
+                                };
+                                let left = col_idx.checked_sub(1).map(glow_at).unwrap_or(0.0);
+                                let bleed = left.max(glow_at(col_idx + 1)) * 0.18;
+                                render_keycap(
+                                    spec,
+                                    slot,
+                                    m.key_h,
+                                    legend_px,
+                                    facing,
+                                    snapshot,
+                                    glow_at(col_idx),
+                                    bleed,
+                                    theme,
+                                )
+                            })
                         }))
                         .children(fx_elements),
-                ),
+                )
+                .child(lamp),
         )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_keycap(
     spec: &KeySpec,
-    unit_px: f32,
+    slot: KeySlot,
     key_h: f32,
     legend_px: f32,
-    show_legends: bool,
-    held: bool,
+    facing: KeyboardFacing,
+    snapshot: &TypingSnapshot,
     glow: f32,
     ambient_bleed: f32,
-    caps_lock_on: bool,
     theme: KeyboardTheme,
-    tier: TypingTier,
 ) -> impl IntoElement {
-    let w = (spec.width_units * unit_px).max(4.5);
+    let w = slot.w;
+    let held = snapshot.held_keys.contains(&spec.id);
     let glow_clamped = glow.clamp(0.0, 1.0);
     let surface_tint = glow_clamped.max(ambient_bleed.clamp(0.0, 0.25));
     let press_depth = if held {
@@ -414,12 +525,14 @@ fn render_keycap(
         _ => (ALPHA_FACE, ALPHA_SKIRT, ALPHA_INK),
     };
 
-    let (glow_face, glow_skirt, glow_halo) = key_glow_palette(spec.id, theme, tier);
+    let (glow_face, glow_skirt, glow_halo) =
+        key_glow_palette(spec.id, theme, snapshot.tier, facing);
 
     // 随余晖与邻键漫反射平滑插值键帽顶盖与侧裙色，松手柔和渐隐无生硬跳闪
     let face_hex = lerp_rgb(rest_face, glow_face, surface_tint);
     let skirt_hex = lerp_rgb(rest_skirt, glow_skirt, surface_tint);
-    let ink_hex = lerp_rgb(rest_ink, 0xFFFFFF, (glow_clamped * 1.35).clamp(0.0, 1.0));
+    let pressed_ink = if spec.is_modifier { 0xFFFFFF } else { 0x502E26 };
+    let ink_hex = lerp_rgb(rest_ink, pressed_ink, glow_clamped);
 
     let radius = if key_h >= 14.0 { 4.2 } else { 3.0 };
     let max_skirt = if key_h >= 14.0 {
@@ -438,17 +551,19 @@ fn render_keycap(
         w,
         key_h,
         legend_px,
-        show_legends,
+        facing,
         ink_hex,
         glow_clamped,
-        caps_lock_on,
+        snapshot.caps_lock_on,
     );
 
     // 固定高度键位槽：底层露出圆润 3D 键帽侧裙，上层亮面顶盖随按键真实下压
     div()
+        .absolute()
+        .left(px(slot.x))
+        .top(px(slot.y))
         .w(px(w))
         .h(px(key_h))
-        .relative()
         .rounded(px(radius))
         .rounded_smoothing(0.5)
         .bg(rgb(skirt_hex))
@@ -482,7 +597,7 @@ fn render_keycap(
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .when_some(cap_mark, |face, mark| face.child(mark)),
+                .child(cap_mark),
         )
 }
 
@@ -492,196 +607,130 @@ fn build_keycap_mark(
     w: f32,
     key_h: f32,
     legend_px: f32,
-    show_legends: bool,
+    facing: KeyboardFacing,
     ink_hex: u32,
     glow: f32,
     caps_lock_on: bool,
-) -> Option<gpui::AnyElement> {
+) -> gpui::AnyElement {
+    let bear_facing = facing == KeyboardFacing::Bear;
+    let bar_h = if key_h >= 14.0 { 1.8 } else { 1.4 };
+    let bar = |width: f32| {
+        div()
+            .w(px(width))
+            .h(px(bar_h))
+            .rounded_full()
+            .bg(rgb(ink_hex))
+    };
+
     match spec.id {
-        // 空格键：居中一颗圆润客制化极简小横杠（不写笨重的 Space 字样）
-        KeyId::Space => {
-            let bar_w = (w * 0.24).clamp(10.0, 26.0);
-            let bar_h = if key_h >= 14.0 { 2.0 } else { 1.6 };
-            Some(
-                div()
-                    .w(px(bar_w))
-                    .h(px(bar_h))
-                    .rounded_full()
-                    .bg(rgb(ink_hex))
-                    .into_any_element(),
-            )
-        }
-        // Esc：草莓粉键帽中央一颗精致小圆点
+        KeyId::Space => svg()
+            .data(include_bytes!("../../../assets/icons/heart.svg").as_slice())
+            .size(px((key_h * 0.76).clamp(6.0, 14.0)))
+            .text_color(rgb(ink_hex))
+            .into_any_element(),
         KeyId::Esc => {
             let dot = if key_h >= 14.0 { 3.6 } else { 2.6 };
-            Some(
-                div()
-                    .size(px(dot))
-                    .rounded_full()
-                    .bg(rgb(ink_hex))
-                    .into_any_element(),
-            )
+            div()
+                .size(px(dot))
+                .rounded_full()
+                .bg(rgb(ink_hex))
+                .into_any_element()
         }
-        // Enter：纯几何圆润 L 型回车折角符号（零缺字风险）
         KeyId::Enter => {
             let total_w = (w * 0.30).clamp(6.5, 11.0);
             let stem_h = if key_h >= 14.0 { 4.8 } else { 3.6 };
-            let stroke = if key_h >= 14.0 { 1.8 } else { 1.4 };
-            Some(
-                div()
-                    .w(px(total_w))
-                    .h(px(stem_h))
-                    .relative()
-                    .child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .w(px(stroke))
-                            .h(px(stem_h))
-                            .rounded_full()
-                            .bg(rgb(ink_hex)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .bottom_0()
-                            .w(px(total_w))
-                            .h(px(stroke))
-                            .rounded_full()
-                            .bg(rgb(ink_hex)),
-                    )
-                    .into_any_element(),
-            )
+            div()
+                .w(px(total_w))
+                .h(px(stem_h))
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .when(bear_facing, |d| d.left_0())
+                        .when(!bear_facing, |d| d.right_0())
+                        .top_0()
+                        .w(px(bar_h))
+                        .h(px(stem_h))
+                        .rounded_full()
+                        .bg(rgb(ink_hex)),
+                )
+                .child(
+                    bar(total_w)
+                        .absolute()
+                        .left_0()
+                        .when(bear_facing, |d| d.top_0())
+                        .when(!bear_facing, |d| d.bottom_0()),
+                )
+                .into_any_element()
         }
-        // Backspace：纯几何左指胶囊（左圆点 + 短横杠）
         KeyId::Backspace => {
-            if !show_legends {
-                return None;
-            }
             let dot = if key_h >= 14.0 { 2.4 } else { 1.8 };
-            let bar_w = (w * 0.24).clamp(4.5, 8.5);
-            let bar_h = if key_h >= 14.0 { 1.8 } else { 1.4 };
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(1.5))
-                    .child(div().size(px(dot)).rounded_full().bg(rgb(ink_hex)))
-                    .child(
-                        div()
-                            .w(px(bar_w))
-                            .h(px(bar_h))
-                            .rounded_full()
-                            .bg(rgb(ink_hex)),
-                    )
-                    .into_any_element(),
-            )
+            div()
+                .flex()
+                .items_center()
+                .gap(px(1.5))
+                .when(bear_facing, |d| d.flex_row_reverse())
+                .child(div().size(px(dot)).rounded_full().bg(rgb(ink_hex)))
+                .child(bar((w * 0.24).clamp(4.5, 8.5)))
+                .into_any_element()
         }
-        // CapsLock：短横杠 + 真实系统大写锁定暖粉指示灯
         KeyId::CapsLock => {
-            if !show_legends && !caps_lock_on {
-                return None;
-            }
             let led_size = if key_h >= 14.0 { 3.0 } else { 2.3 };
-            let bar_w = (w * 0.24).clamp(4.0, 8.0);
-            let bar_h = if key_h >= 14.0 { 1.8 } else { 1.4 };
             let led_hex = if caps_lock_on {
                 if glow > 0.35 { 0xFFFFFF } else { 0xF06884 }
             } else {
                 0xCBB9AA
             };
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.5))
-                    .child(
-                        div()
-                            .size(px(led_size))
-                            .rounded_full()
-                            .bg(rgb(led_hex))
-                            .when(caps_lock_on, |d| {
-                                d.shadow(vec![
-                                    BoxShadow::new(
-                                        px(0.0),
-                                        px(0.0),
-                                        rgb_with_alpha(0xFF7B98, 0.85),
-                                    )
-                                    .blur_radius(px(4.0)),
-                                ])
-                            }),
-                    )
-                    .when(show_legends, |row| {
-                        row.child(
-                            div()
-                                .w(px(bar_w))
-                                .h(px(bar_h))
-                                .rounded_full()
-                                .bg(rgb(ink_hex)),
-                        )
-                    })
-                    .into_any_element(),
-            )
-        }
-        // 其余修饰键：极简圆润短横线（完全像高定无刻/符号客制化键帽，绝不裁切或乱码）
-        _ if spec.is_modifier => {
-            if !show_legends {
-                return None;
-            }
-            let bar_w = (w * 0.32).clamp(4.5, 11.0);
-            let bar_h = if key_h >= 14.0 { 1.8 } else { 1.4 };
-            Some(
-                div()
-                    .w(px(bar_w))
-                    .h(px(bar_h))
-                    .rounded_full()
-                    .bg(rgb(ink_hex))
-                    .into_any_element(),
-            )
-        }
-        // 常规主键：开启刻字时显示清晰居中单字符（紧凑单熊与宽版双熊均完整显示，0.75x 缩放下依然不丢失）
-        _ => {
-            if show_legends && spec.label.len() == 1 && w >= 7.5 {
-                Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.5))
+                .when(bear_facing, |d| d.flex_row_reverse())
+                .child(
                     div()
-                        .font_family("Segoe UI")
-                        .text_size(px(legend_px))
-                        .line_height(px(legend_px + 0.5))
-                        .font_weight(if glow > 0.35 {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::SEMIBOLD
-                        })
-                        .text_color(rgb(ink_hex))
-                        .child(spec.label)
-                        .into_any_element(),
-                )
-            } else if !show_legends && matches!(spec.id, KeyId::F | KeyId::J) {
-                Some(
-                    div()
-                        .w(px(3.2))
-                        .h(px(1.4))
+                        .size(px(led_size))
                         .rounded_full()
-                        .bg(rgb(if glow > 0.35 { 0xFFFFFF } else { 0xCBB7A7 }))
-                        .into_any_element(),
+                        .bg(rgb(led_hex))
+                        .when(caps_lock_on, |d| {
+                            d.shadow(vec![
+                                BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(0xFF7B98, 0.85))
+                                    .blur_radius(px(4.0)),
+                            ])
+                        }),
                 )
-            } else {
-                None
-            }
+                .child(bar((w * 0.24).clamp(4.0, 8.0)))
+                .into_any_element()
         }
+        _ if spec.is_modifier => bar((w * 0.32).clamp(4.5, 11.0)).into_any_element(),
+        // 键位随键盘转向，字母、数字和标点始终面向屏幕。
+        _ => div()
+            .font_family("Segoe UI")
+            .text_size(px(legend_px))
+            .line_height(px(legend_px))
+            .font_weight(if glow > 0.35 {
+                FontWeight::BOLD
+            } else {
+                FontWeight::SEMIBOLD
+            })
+            .text_color(rgb(ink_hex))
+            .child(spec.label)
+            .into_any_element(),
     }
 }
 
-fn key_glow_palette(key: KeyId, theme: KeyboardTheme, tier: TypingTier) -> (u32, u32, u32) {
+fn key_glow_palette(
+    key: KeyId,
+    theme: KeyboardTheme,
+    tier: TypingTier,
+    facing: KeyboardFacing,
+) -> (u32, u32, u32) {
     let (mut face, mut skirt, mut halo) = match theme {
         KeyboardTheme::Yier => (YIER_GLOW_FACE, YIER_GLOW_SKIRT, YIER_GLOW_HALO),
         KeyboardTheme::Bubu => (BUBU_GLOW_FACE, BUBU_GLOW_SKIRT, BUBU_GLOW_HALO),
         KeyboardTheme::DuoShared => {
             if key == KeyId::Space {
                 (SPACE_GLOW_FACE, SPACE_GLOW_SKIRT, SPACE_GLOW_HALO)
-            } else if key.is_left_side() {
+            } else if key.is_left_side() == (facing == KeyboardFacing::Viewer) {
                 (YIER_GLOW_FACE, YIER_GLOW_SKIRT, YIER_GLOW_HALO)
             } else {
                 (BUBU_GLOW_FACE, BUBU_GLOW_SKIRT, BUBU_GLOW_HALO)
@@ -717,4 +766,56 @@ fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
 fn rgb_with_alpha(hex: u32, alpha: f32) -> Rgba {
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
     rgba((hex << 8) | a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_is_nearest_the_bears_and_the_two_glow_colors_follow_the_keys() {
+        for width in [164., 218., 227., 273., 302., 327., 378., 453.] {
+            let m = keyboard_metrics(width);
+            let slot = |facing, key| {
+                let (row, _, x, w) = key_layout_pos(key).unwrap();
+                m.slot(facing, row, x, w)
+            };
+            for facing in [KeyboardFacing::Bear, KeyboardFacing::Viewer] {
+                let is_bear = facing == KeyboardFacing::Bear;
+                assert_eq!(
+                    slot(facing, KeyId::Space).y < slot(facing, KeyId::Digit1).y,
+                    is_bear
+                );
+                let (left, right) = if is_bear {
+                    (KeyId::L, KeyId::A)
+                } else {
+                    (KeyId::A, KeyId::L)
+                };
+                assert!(slot(facing, left).x < slot(facing, right).x);
+                let color = |key| {
+                    key_glow_palette(key, KeyboardTheme::DuoShared, TypingTier::Normal, facing).0
+                };
+                assert_eq!(color(left), YIER_GLOW_FACE);
+                assert_eq!(color(right), BUBU_GLOW_FACE);
+                for key in KEYBOARD_ROWS.iter().flat_map(|row| row.iter()) {
+                    let bounds = slot(facing, key.id);
+                    assert!(bounds.x >= 0.0 && bounds.w > 0.0);
+                    assert!(bounds.x + bounds.w <= width - 2.0 * (m.outer_pad_x + 3.0));
+                    assert!(bounds.y + m.key_h <= m.plate_h - 2.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focus_light_freezes_at_the_remaining_fraction_and_clears_on_reset() {
+        assert_eq!(
+            FocusLight::from_timer(1500, 25, true).unwrap().remaining,
+            1.0
+        );
+        let paused = FocusLight::from_timer(375, 25, false).unwrap();
+        assert!(!paused.running);
+        assert_eq!(paused.remaining, 0.25);
+        assert!(FocusLight::from_timer(1500, 25, false).is_none());
+    }
 }

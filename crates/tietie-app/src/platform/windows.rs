@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tietie_core::WorkArea;
@@ -22,14 +23,17 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateIcon, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetWindow,
     GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic,
     IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCDESTROY,
     WM_SETICON, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
@@ -46,6 +50,15 @@ const USER_DEFAULT_DPI: f32 = 96.0;
 
 fn to_hwnd(handle: NativeWindowHandle) -> HWND {
     HWND(handle.0 as *mut c_void)
+}
+
+pub fn try_activate_control_window(handle: NativeWindowHandle) -> bool {
+    let hwnd = to_hwnd(handle);
+    unsafe {
+        // 最小化窗口仍需走框架的还原流程。
+        !IsIconic(hwnd).as_bool()
+            && (GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd).as_bool())
+    }
 }
 
 pub fn extract_native_handle(window: &gpui::Window) -> Option<NativeWindowHandle> {
@@ -436,6 +449,22 @@ pub fn is_left_mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+pub fn idle_duration() -> Option<Duration> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetLastInputInfo(&mut last)
+            .as_bool()
+            .then(|| Duration::from_millis(GetTickCount().wrapping_sub(last.dwTime) as u64))
+    }
+}
+
+pub fn local_hour() -> u16 {
+    unsafe { GetLocalTime().wHour }
+}
+
 const MIN_DOCK_HOST_WIDTH_PX: i32 = 120;
 const MIN_DOCK_HOST_HEIGHT_PX: i32 = 60;
 
@@ -613,6 +642,52 @@ fn visible_occluder_rect(hwnd: HWND, self_pid: u32) -> Option<PhysicalRect> {
         }
         Some(rect)
     }
+}
+
+struct HideSearch {
+    fraction: f32,
+    headroom: f32,
+    found: Option<DockedWindowTarget>,
+}
+
+/// 与普通停靠共用宿主过滤和遮挡检查，只选能容纳探头动画的可见顶边。
+pub fn find_hiding_window(fraction: f32, headroom: f32) -> Option<DockedWindowTarget> {
+    let mut search = HideSearch { fraction, headroom, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(enum_hiding_windows), LPARAM(&mut search as *mut HideSearch as isize));
+    }
+    search.found
+}
+
+unsafe extern "system" fn enum_hiding_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = unsafe { &mut *(lparam.0 as *mut HideSearch) };
+    let Some(rect) = visible_occluder_rect(hwnd, std::process::id()) else {
+        return BOOL(1);
+    };
+    let x = rect.left + (rect.width() as f32 * search.fraction).round() as i32;
+    let Some((_, _, work_area, dpi_scale)) = monitor_metrics_for_point(POINT { x, y: rect.top }) else {
+        return BOOL(1);
+    };
+    if rect.top as f32 / dpi_scale < work_area.top + search.headroom
+        || rect.width() as f32 / dpi_scale < search.headroom * 2.5
+        || x as f32 / dpi_scale - search.headroom * 0.54 < work_area.left
+        || x as f32 / dpi_scale + search.headroom * 0.54 > work_area.right()
+        || rect.top as f32 / dpi_scale > work_area.bottom()
+    {
+        return BOOL(1);
+    }
+    let target = DockedWindowTarget {
+        hwnd: NativeWindowHandle(hwnd.0 as isize),
+        pid: window_pid(hwnd),
+        rect,
+        work_area,
+        dpi_scale,
+    };
+    if matches!(poll_docked_window(target, x), DockedWindowStatus::Visible { .. }) {
+        search.found = Some(target);
+        return BOOL(0);
+    }
+    BOOL(1)
 }
 
 struct DockSearchContext {

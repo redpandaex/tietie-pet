@@ -11,7 +11,7 @@ use gpui::RenderImage;
 use image::Frame;
 use smallvec::smallvec;
 use tietie_assets::{CharacterSpriteBank, DuoSpriteBank, SpriteManifest, rgba_to_bgra};
-use tietie_core::{BearKind, DuoSceneKind, Facing};
+use tietie_core::{BearKind, BreakPose, DuoSceneKind, Facing, SnackKind};
 
 #[derive(Clone)]
 pub struct CachedClip {
@@ -41,6 +41,8 @@ pub struct SpriteCache {
     banks: HashMap<BearKind, HashMap<String, CachedClip>>,
     duo_clips: HashMap<DuoSceneKind, CachedClip>,
     portraits: HashMap<BearKind, Arc<RenderImage>>,
+    snacks: [Arc<RenderImage>; 3],
+    pub play: Arc<PlayArt>,
     app_icon: Option<Arc<RenderImage>>,
 }
 
@@ -81,6 +83,16 @@ impl SpriteCache {
             }
         }
 
+        // 菜单、陪伴面板和键盘边的点心共用三格透明图集。
+        let sheet = image::load_from_memory(include_bytes!("../../../assets/icons/snacks.png"))?;
+        let tile = sheet.width() / 3;
+        let snacks = std::array::from_fn(|i| {
+            rgba_image_to_render(
+                sheet
+                    .crop_imm(i as u32 * tile, 0, tile, sheet.height())
+                    .into_rgba8(),
+            )
+        });
         let app_icon = image::open(assets_root.join("icon.png"))
             .ok()
             .map(|img| rgba_image_to_render(img.to_rgba8()));
@@ -89,6 +101,8 @@ impl SpriteCache {
             banks,
             duo_clips,
             portraits,
+            snacks,
+            play: Arc::new(PlayArt::load()?),
             app_icon,
         })
     }
@@ -113,6 +127,65 @@ impl SpriteCache {
 
     pub fn app_icon(&self) -> Option<Arc<RenderImage>> {
         self.app_icon.clone()
+    }
+
+    pub fn snack(&self, snack: SnackKind) -> Arc<RenderImage> {
+        let index = match snack {
+            SnackKind::MilkTea => 0,
+            SnackKind::StrawberryCake => 1,
+            SnackKind::Watermelon => 2,
+        };
+        self.snacks[index].clone()
+    }
+}
+
+pub struct PlayArt {
+    yier: [Arc<RenderImage>; 4],
+    bubu: [Arc<RenderImage>; 4],
+    pub phone_together: Arc<RenderImage>,
+    pub peek: Arc<RenderImage>,
+    pub point_left: Arc<RenderImage>,
+    pub point_right: Arc<RenderImage>,
+}
+
+impl PlayArt {
+    fn load() -> Result<Self> {
+        let duo = image::load_from_memory(include_bytes!("../../../assets/sprites/duo/play.png"))?;
+        let pointing = duo.crop_imm(75, 358, 192, 238).into_rgba8();
+        Ok(Self {
+            yier: Self::poses(include_bytes!("../../../assets/sprites/yier/breaks.png"))?,
+            bubu: Self::poses(include_bytes!("../../../assets/sprites/bubu/breaks.png"))?,
+            phone_together: rgba_image_to_render(duo.crop_imm(120, 30, 384, 234).into_rgba8()),
+            peek: rgba_image_to_render(duo.crop_imm(350, 392, 207, 184).into_rgba8()),
+            point_left: rgba_image_to_render(tietie_assets::flip_horizontal(&pointing)),
+            point_right: rgba_image_to_render(pointing),
+        })
+    }
+
+    fn poses(bytes: &[u8]) -> Result<[Arc<RenderImage>; 4]> {
+        let sheet = image::load_from_memory(bytes)?;
+        // 两张 2×2 图集的姿势和基线一致，按各自轮廓保留纸团和枕头的下沿。
+        Ok([
+            (31, 31, 195, 198),
+            (275, 31, 190, 198),
+            (30, 275, 195, 218),
+            (275, 275, 190, 216),
+        ]
+        .map(|(x, y, w, h)| rgba_image_to_render(sheet.crop_imm(x, y, w, h).into_rgba8())))
+    }
+
+    pub fn pose(&self, kind: BearKind, pose: BreakPose) -> Arc<RenderImage> {
+        let frames = match kind {
+            BearKind::Yier => &self.yier,
+            BearKind::Bubu => &self.bubu,
+        };
+        let index = match pose {
+            BreakPose::Phone => 0,
+            BreakPose::Caught => 1,
+            BreakPose::Paper => 2,
+            BreakPose::Yawn => 3,
+        };
+        frames[index].clone()
     }
 }
 
