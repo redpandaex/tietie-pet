@@ -12,8 +12,9 @@ use gpui::{
 use tietie_core::{BearKind, BreakClock, BreakPose, BreakScene, DisplayMode, TypingMode};
 
 use crate::platform::{self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle};
-use crate::sprites::PlayArt;
+use crate::sprites::SpriteCache;
 use crate::state::{self, AppState};
+use tietie_core::Facing;
 
 const ROUND_TIME: Duration = Duration::from_secs(25);
 const NEXT_ROUND: Duration = Duration::from_secs(12 * 60);
@@ -41,6 +42,33 @@ pub enum Costume {
     PointRight(bool),
 }
 
+impl Costume {
+    /// 从看手机到藏好保持同一个站位，避免受惊时突然分裂为两个浮窗。
+    pub fn phone_scene(self) -> bool {
+        matches!(
+            self,
+            Self::Break(BreakScene {
+                pose: BreakPose::Phone | BreakPose::Caught,
+                ..
+            })
+        )
+    }
+}
+
+/// 键盘模式在惊讶动作结束时切回实时爪姿，返回值中的系数从 1 缓降到 0。
+/// 普通桌宠仍在同一个浮窗内完整演完收手机的动作。
+pub fn typing_pose(costume: Option<Costume>) -> (Option<Costume>, f32) {
+    const RESUME_AT: f32 = 0.54;
+    if let Some(Costume::Break(scene)) = costume
+        && scene.pose == BreakPose::Caught
+        && scene.elapsed >= RESUME_AT
+    {
+        let t = ((scene.elapsed - RESUME_AT) / 0.28).clamp(0.0, 1.0);
+        return (None, (1.0 - t).powi(2));
+    }
+    (costume, 0.0)
+}
+
 impl PlayState {
     pub fn new() -> Self {
         let now = Instant::now();
@@ -57,7 +85,11 @@ impl PlayState {
     }
 
     pub fn sharing_phone(&self) -> bool {
-        self.pair_on_desktop && self.breaks.watching_phone()
+        self.pair_on_desktop
+            && self
+                .breaks
+                .scene(Instant::now())
+                .is_some_and(|s| Costume::Break(s).phone_scene())
     }
 
     pub fn hint(&self) -> Option<&'static str> {
@@ -118,11 +150,11 @@ pub fn tick_second(cx: &mut App) {
         && prefs.patrol_enabled
         && now >= app.play.next_hide
         && idle.is_some_and(|t| t < Duration::from_secs(45));
-    if app.overlays.values().any(|s| {
-        !s.window
-            .read_with(cx, |v, _| v.can_play())
-            .unwrap_or(false)
-    }) {
+    if app
+        .overlays
+        .values()
+        .any(|s| !s.window.read_with(cx, |v, _| v.can_play()).unwrap_or(false))
+    {
         return;
     }
     if can_hide && app.play.breaks.scene(now).is_none() {
@@ -164,52 +196,235 @@ pub fn start_phone(cx: &mut App) {
     arrange_phone(cx);
 }
 
-/// 返回相对于桌沿的插图，普通桌宠、独立键盘和双熊键盘共用动作。
+pub fn start_nap(cx: &mut App) {
+    cancel_hide(cx);
+    if cx.global::<AppState>().duo_overlay.is_some() {
+        state::finish_duo_scene(cx);
+    }
+    let app = cx.global_mut::<AppState>();
+    if app.save.preferences.typing_mode.is_active() {
+        app.play.breaks.start_nap(Instant::now());
+        return;
+    }
+    app.play.breaks.dismiss();
+    let windows: Vec<_> = app.overlays.values().map(|slot| slot.window).collect();
+    for window in windows {
+        let _ = window.update(cx, |view, _, cx| view.start_nap(cx));
+    }
+}
+
+/// 按图集原始比例排列床头、睡眠原画和前景被子。床脚对齐支撑面。
+pub fn sleeping(sprites: &SpriteCache, kind: BearKind, height: f32, elapsed: f32) -> gpui::Div {
+    let (bed, phase) = match kind {
+        BearKind::Yier => (&sprites.play.strawberry_bed, 0.0),
+        BearKind::Bubu => (&sprites.play.moon_bed, 1.1),
+    };
+    let breath = (elapsed * 1.55 + phase).sin();
+    // 刚躺下时头轻轻落到枕头上，被子从胸口拉到下巴。
+    let settling = (1.0 - elapsed / 0.42).clamp(0.0, 1.0).powi(2);
+    let unit = height / 294.0;
+    let sleeper = sprites.clip(kind, "sleep").frame(0, Facing::Right);
+    div()
+        .relative()
+        .w(px(312.0 * unit))
+        .h(px(height))
+        .child(
+            img(bed.headboard.clone())
+                .absolute()
+                .left(px(16.0 * unit))
+                .top(px(6.0 * unit))
+                .w(px(280.0 * unit))
+                .h(px(166.0 * unit)),
+        )
+        .child(
+            img(sleeper)
+                .absolute()
+                .left(px(6.0 * unit))
+                .top(px((-74.0 - 3.0 * breath - 16.0 * settling) * unit))
+                .size(px(300.0 * unit))
+                .object_fit(ObjectFit::Contain),
+        )
+        .child(
+            img(bed.blanket.clone())
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .w_full()
+                .h(px((162.0 + 3.0 * breath - 30.0 * settling) * unit))
+                .object_fit(ObjectFit::Fill),
+        )
+}
+
+/// 看屏幕时轻轻探身，笑时短促地颠两下，收手机时先下沉再弹起。
+fn phone_figure(
+    sprites: &SpriteCache,
+    kind: BearKind,
+    scene: BreakScene,
+    height: f32,
+    shared: bool,
+) -> gpui::Div {
+    let art = &sprites.play;
+    let (frames, aspect) = if shared {
+        (&art.shared_phone, 328.0 / 220.0)
+    } else {
+        let frames = match kind {
+            BearKind::Yier => &art.yier_phone,
+            BearKind::Bubu => &art.bubu_phone,
+        };
+        (frames, 208.0 / 229.0)
+    };
+    let t = scene.elapsed;
+    let (frame, offset) = if scene.pose == BreakPose::Caught {
+        // 单熊没有半收起的原画，先连爪带手机一起下沉，再切换到空爪。
+        let dip = if frames.lowering.is_some() {
+            0.033
+        } else {
+            0.09
+        };
+        if t < 0.08 {
+            (&frames.watching, -0.022 * (t / 0.08))
+        } else if t < 0.21 {
+            let half = frames.lowering.as_ref().unwrap_or(&frames.watching);
+            let progress = (t - 0.08) / 0.13;
+            (half, -0.022 + (dip + 0.022) * progress * progress)
+        } else {
+            let settle = (t - 0.21) * 9.0;
+            (
+                &frames.surprised,
+                dip * (-settle).exp() * (settle * 3.6).cos(),
+            )
+        }
+    } else {
+        let cycle = t % 7.2;
+        let laugh_at = if cycle < 4.0 { 1.12 } else { 5.35 };
+        let laugh = (cycle - laugh_at) / 0.72;
+        if (0.0..1.0).contains(&laugh) {
+            let bounce = (std::f32::consts::TAU * laugh).sin().abs();
+            (&frames.laughing, -0.028 * bounce)
+        } else {
+            let nod = (t * 2.7).sin() * 0.009;
+            (&frames.watching, nod + 0.007 * (t * 4.4).sin())
+        }
+    };
+    let width = height * aspect;
+    div()
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .overflow_hidden()
+        .child(
+            img(frame.clone())
+                .absolute()
+                .w_full()
+                .h_full()
+                .top(px(height * (0.028 + offset)))
+                .object_fit(ObjectFit::Contain),
+        )
+}
+
+/// 保持原画比例，动作只改变整帧的位置和道具的位置。
+/// 坐标使用原图像素，单熊画布 256×256，双熊画布 384×256。
 pub fn figure(
-    art: &PlayArt,
+    sprites: &SpriteCache,
     kind: BearKind,
     costume: Costume,
     height: f32,
     shared: bool,
 ) -> gpui::Div {
-    let (image, dx, dy, ratio) = match costume {
+    let art = &sprites.play;
+    let frame = |clip, index| sprites.clip(kind, clip).frame(index, Facing::Right);
+    let (body, [x, y, w, h], dx, dy) = match costume {
         Costume::PointRight(right) => {
-            let frame = if right {
-                &art.point_right
-            } else {
-                &art.point_left
-            };
-            (frame.clone(), 0.0, 0.0, 0.85)
+            let facing = if right { Facing::Right } else { Facing::Left };
+            let body = sprites.clip(BearKind::Bubu, "walk").frame(3, facing);
+            (body, [48., 67., 160., 170.], 0., 0.)
         }
         Costume::Break(scene) => {
             let t = scene.elapsed;
-            let (x, y) = match scene.pose {
-                BreakPose::Phone => (0.0, (t * 4.3).sin().abs() * 0.018),
-                BreakPose::Caught => (
-                    0.012 * (t * 31.0).sin(),
-                    (t * 8.0).min(std::f32::consts::PI).sin() * 0.10,
-                ),
+            if scene.pose == BreakPose::Yawn && t >= 1.0 {
+                return sleeping(sprites, kind, height, t - 1.0);
+            }
+            match scene.pose {
+                BreakPose::Phone | BreakPose::Caught => {
+                    return phone_figure(sprites, kind, scene, height, shared);
+                }
                 BreakPose::Paper => (
-                    (t * 37.0).sin() * 0.035 * (1.0 - t / 1.5),
-                    (t * 9.0).sin().abs() * 0.025,
+                    frame("type_sweat", 0),
+                    [26., 36., 204., 202.],
+                    (t * 37.0).sin() * 0.03 * (1.0 - t / 1.5),
+                    (t * 9.0).sin().abs() * 0.02,
                 ),
-                BreakPose::Yawn => (0.012 * (t * 1.6).sin(), (t * 1.6).sin().abs() * 0.028),
-            };
-            if shared && scene.pose == BreakPose::Phone {
-                (art.phone_together.clone(), x, y, 1.65)
-            } else {
-                (art.pose(kind, scene.pose), x, y, 1.0)
+                BreakPose::Yawn => (
+                    frame("sleep", 0),
+                    [44., 62., 174., 175.],
+                    0.012 * (t * 1.6).sin(),
+                    (t * 1.6).sin().abs() * 0.025,
+                ),
             }
         }
     };
-    div().w(px(height * ratio)).h(px(height)).relative().child(
+
+    let scale = height / h;
+    let layer = |image: Arc<RenderImage>, left: f32, top: f32, width: f32, height: f32| {
         img(image)
             .absolute()
-            .left(px(dx * height))
-            .bottom(px(dy * height))
-            .size_full()
-            .object_fit(ObjectFit::Contain),
-    )
+            .left(px(left * scale))
+            .top(px(top * scale))
+            .w(px(width * scale))
+            .h(px(height * scale))
+            .object_fit(ObjectFit::Contain)
+    };
+    let width = 256.0;
+    let mut stage = div()
+        .absolute()
+        .left(px(dx * height - x * scale))
+        .top(px(-dy * height - y * scale))
+        .w(px(width * scale))
+        .h(px(256.0 * scale))
+        .child(layer(body, 0., 0., width, 256.));
+
+    stage = match costume {
+        Costume::PointRight(right) => {
+            let left = if right { 174. } else { 45. };
+            stage.child(
+                div()
+                    .absolute()
+                    .left(px(left * scale))
+                    .top(px(150. * scale))
+                    .text_color(gpui::rgb(0xC95E43))
+                    .font_family("Segoe UI")
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_size(px(40. * scale))
+                    .line_height(px(39. * scale))
+                    .child(if right { "»" } else { "«" }),
+            )
+        }
+        Costume::Break(scene) => {
+            let t = scene.elapsed;
+            match scene.pose {
+                BreakPose::Phone | BreakPose::Caught => stage,
+                BreakPose::Paper => {
+                    let progress = ((t - 0.45) / 0.85).clamp(0., 1.);
+                    let side = if kind == BearKind::Yier { -1. } else { 1. };
+                    let size = 47. - 12. * progress;
+                    let left = 130. - size * 0.5 + side * progress * 84.;
+                    let top = 192. - (progress * std::f32::consts::PI).sin() * 29. + progress * 16.;
+                    stage.child(
+                        layer(art.paper.clone(), left, top, size, size)
+                            .opacity(((1.5 - t) * 5.).clamp(0., 1.)),
+                    )
+                }
+                BreakPose::Yawn => {
+                    let pillow = match kind {
+                        BearKind::Yier => art.pillow_pink.clone(),
+                        BearKind::Bubu => art.pillow_blue.clone(),
+                    };
+                    stage.child(layer(pillow, 84., 177. + (t * 2.5).sin() * 1.5, 94., 62.))
+                }
+            }
+        }
+    };
+    div().relative().w(px(w * scale)).h(px(height)).child(stage)
 }
 
 #[derive(Clone, Copy)]
@@ -298,7 +513,10 @@ fn start_hide(cx: &mut App, manual: bool) {
         return;
     }
     let spot = HidingSpot::new(host, fraction);
-    let art = app.sprites.play.peek.clone();
+    let art = app
+        .sprites
+        .clip(BearKind::Yier, "type_normal")
+        .frame(0, Facing::Right);
     let width = 108.0 * scale;
     let height = HIDDEN_HEIGHT;
     let x = spot.x - width * 0.5;
@@ -493,30 +711,31 @@ impl Render for PeekView {
             .relative()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.defer(cancel_hide));
+        // 上抬和探头使用同一张 256px 原画，耳尖在 y=40，爪底在 y=236。
+        let portrait = |x: f32, y: f32| {
+            img(self.art.clone())
+                .absolute()
+                .left(px((-10.0 - x) * self.scale))
+                .top(px((y - 18.0) * self.scale))
+                .size(px(128.0 * self.scale))
+                .object_fit(ObjectFit::Contain)
+        };
         if let Some(at) = self.found_at {
             let progress = (at.elapsed().as_secs_f32() / 0.30).min(1.0);
-            let top = 4.0 + 78.0 * (1.0 - progress).powi(3);
-            return root.child(
-                img(self.art.clone())
-                    .absolute()
-                    .top(px(top * self.scale))
-                    .w(px(108.0 * self.scale))
-                    .h(px(96.0 * self.scale))
-                    .object_fit(ObjectFit::Contain),
-            );
+            return root.child(portrait(0., 83. * (1. - progress).powi(3)));
         }
-        // 两只耳尖交替上下探动，中心与探头原画上的耳朵对齐。
-        root.children([(12.0, 0.0), (68.0, 1.6)].map(|(x, phase)| {
+        root.children([(12.0, 0.0), (79.0, 1.6)].map(|(x, phase)| {
             let wiggle = (self.started.elapsed().as_secs_f32() * 4.0 + phase).sin() * 2.0;
             div()
                 .absolute()
                 .left(px(x * self.scale))
-                .bottom(px((-12.0 + wiggle) * self.scale))
-                .size(px(28.0 * self.scale))
-                .rounded_full()
+                .bottom_0()
+                .w(px(19.0 * self.scale))
+                .h(px(15.5 * self.scale))
+                .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::found))
-                .bg(gpui::rgb(0x523025))
+                .child(portrait(x, -wiggle))
         }))
     }
 }

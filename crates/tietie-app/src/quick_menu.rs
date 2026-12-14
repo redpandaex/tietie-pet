@@ -273,6 +273,10 @@ fn interaction_page(
                     state::close_quick_menu(cx);
                     play::start_phone(cx);
                 }))
+                .child(footer_btn("qm-nap", "小睡", ACCENT, BG_HOVER, |cx| {
+                    state::close_quick_menu(cx);
+                    play::start_nap(cx);
+                }))
                 .when(
                     prefs.display_mode.shows(BearKind::Yier) && !prefs.click_through,
                     |row| {

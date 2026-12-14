@@ -11,7 +11,7 @@ use gpui::RenderImage;
 use image::Frame;
 use smallvec::smallvec;
 use tietie_assets::{CharacterSpriteBank, DuoSpriteBank, SpriteManifest, rgba_to_bgra};
-use tietie_core::{BearKind, BreakPose, DuoSceneKind, Facing, SnackKind};
+use tietie_core::{BearKind, DuoSceneKind, Facing, SnackKind};
 
 #[derive(Clone)]
 pub struct CachedClip {
@@ -75,10 +75,10 @@ impl SpriteCache {
             banks.insert(kind, clips);
         }
 
-        let raw_duo = DuoSpriteBank::load(&manifest, assets_root);
+        let mut raw_duo = DuoSpriteBank::load(&manifest, assets_root);
         let mut duo_clips = HashMap::new();
         for scene in [DuoSceneKind::Hug, DuoSceneKind::SnackShare] {
-            if let Some(loaded) = raw_duo.clips.get(scene.clip_key()).cloned() {
+            if let Some(loaded) = raw_duo.clips.remove(scene.clip_key()) {
                 duo_clips.insert(scene, convert_loaded_clip(loaded));
             }
         }
@@ -139,53 +139,86 @@ impl SpriteCache {
     }
 }
 
+/// 手机与握住它的爪子在同一帧，避免手势切换时手机悬空。
+pub struct PhoneFrames {
+    pub watching: Arc<RenderImage>,
+    pub laughing: Arc<RenderImage>,
+    pub lowering: Option<Arc<RenderImage>>,
+    pub surprised: Arc<RenderImage>,
+}
+
 pub struct PlayArt {
-    yier: [Arc<RenderImage>; 4],
-    bubu: [Arc<RenderImage>; 4],
-    pub phone_together: Arc<RenderImage>,
-    pub peek: Arc<RenderImage>,
-    pub point_left: Arc<RenderImage>,
-    pub point_right: Arc<RenderImage>,
+    pub shared_phone: PhoneFrames,
+    pub yier_phone: PhoneFrames,
+    pub bubu_phone: PhoneFrames,
+    pub paper: Arc<RenderImage>,
+    pub pillow_pink: Arc<RenderImage>,
+    pub pillow_blue: Arc<RenderImage>,
+    pub strawberry_bed: Bed,
+    pub moon_bed: Bed,
+}
+
+pub struct Bed {
+    pub headboard: Arc<RenderImage>,
+    pub blanket: Arc<RenderImage>,
 }
 
 impl PlayArt {
     fn load() -> Result<Self> {
-        let duo = image::load_from_memory(include_bytes!("../../../assets/sprites/duo/play.png"))?;
-        let pointing = duo.crop_imm(75, 358, 192, 238).into_rgba8();
+        // 以头顶和桌沿为锚点对齐图集，两列的中心间距略小于半个画布。
+        let duo = image::load_from_memory(include_bytes!("../../../assets/sprites/duo/phone.png"))?;
+        let watching = duo.crop_imm(31, 17, 328, 220).into_rgba8();
+        // 共享第一帧的头部。下排原画的下巴相对上排高 3px，
+        // 手机顶边又比两侧腮红高 10px，只在两张脸之间提前切到手部图层。
+        let tucked = |x: u32, sweat: bool| {
+            let mut frame = watching.clone();
+            let mut layer = |left: u32, top: u32, w, h| {
+                let part = duo.crop_imm(x + left, 274 + top - 3, w, h).into_rgba8();
+                image::imageops::replace(&mut frame, &part, left.into(), top.into());
+            };
+            layer(0, 164, 328, 56);
+            layer(98, 154, 129, 10);
+            if sweat {
+                layer(276, 64, 24, 32);
+            }
+            rgba_image_to_render(frame)
+        };
+        let solo =
+            image::load_from_memory(include_bytes!("../../../assets/sprites/phone-solo.png"))?;
+        let single = |y| {
+            let frame = |x| rgba_image_to_render(solo.crop_imm(x, y, 208, 229).into_rgba8());
+            PhoneFrames {
+                watching: frame(24),
+                laughing: frame(276),
+                lowering: None,
+                surprised: frame(528),
+            }
+        };
+        let props =
+            image::load_from_memory(include_bytes!("../../../assets/icons/play-props.png"))?;
+        let sprite = |x, y, width, height| {
+            rgba_image_to_render(props.crop_imm(x, y, width, height).into_rgba8())
+        };
+        let beds = image::load_from_memory(include_bytes!("../../../assets/icons/beds.png"))?;
+        let bed = |x: u32| Bed {
+            headboard: rgba_image_to_render(beds.crop_imm(x + 20, 102, 280, 166).into_rgba8()),
+            blanket: rgba_image_to_render(beds.crop_imm(x + 4, 417, 312, 162).into_rgba8()),
+        };
         Ok(Self {
-            yier: Self::poses(include_bytes!("../../../assets/sprites/yier/breaks.png"))?,
-            bubu: Self::poses(include_bytes!("../../../assets/sprites/bubu/breaks.png"))?,
-            phone_together: rgba_image_to_render(duo.crop_imm(120, 30, 384, 234).into_rgba8()),
-            peek: rgba_image_to_render(duo.crop_imm(350, 392, 207, 184).into_rgba8()),
-            point_left: rgba_image_to_render(tietie_assets::flip_horizontal(&pointing)),
-            point_right: rgba_image_to_render(pointing),
+            shared_phone: PhoneFrames {
+                lowering: Some(tucked(31, false)),
+                surprised: tucked(402, true),
+                watching: rgba_image_to_render(watching),
+                laughing: rgba_image_to_render(duo.crop_imm(402, 17, 328, 220).into_rgba8()),
+            },
+            yier_phone: single(12),
+            bubu_phone: single(266),
+            paper: sprite(216, 46, 131, 125),
+            pillow_pink: sprite(25, 239, 151, 103),
+            pillow_blue: sprite(202, 239, 156, 103),
+            strawberry_bed: bed(0),
+            moon_bed: bed(320),
         })
-    }
-
-    fn poses(bytes: &[u8]) -> Result<[Arc<RenderImage>; 4]> {
-        let sheet = image::load_from_memory(bytes)?;
-        // 两张 2×2 图集的姿势和基线一致，按各自轮廓保留纸团和枕头的下沿。
-        Ok([
-            (31, 31, 195, 198),
-            (275, 31, 190, 198),
-            (30, 275, 195, 218),
-            (275, 275, 190, 216),
-        ]
-        .map(|(x, y, w, h)| rgba_image_to_render(sheet.crop_imm(x, y, w, h).into_rgba8())))
-    }
-
-    pub fn pose(&self, kind: BearKind, pose: BreakPose) -> Arc<RenderImage> {
-        let frames = match kind {
-            BearKind::Yier => &self.yier,
-            BearKind::Bubu => &self.bubu,
-        };
-        let index = match pose {
-            BreakPose::Phone => 0,
-            BreakPose::Caught => 1,
-            BreakPose::Paper => 2,
-            BreakPose::Yawn => 3,
-        };
-        frames[index].clone()
     }
 }
 
@@ -210,4 +243,25 @@ fn convert_loaded_clip(loaded: tietie_assets::LoadedClip) -> CachedClip {
 
 fn rgba_image_to_render(img: image::RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(rgba_to_bgra(img))]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hiding_the_phone_keeps_both_faces_registered() {
+        let frames = PlayArt::load().unwrap().shared_phone;
+        let watching = frames.watching.as_bytes(0).unwrap();
+        let stride = 328 * 4;
+        for pose in [frames.lowering.as_ref().unwrap(), &frames.surprised] {
+            let pixels = pose.as_bytes(0).unwrap();
+            // 两只熊的眼睛、嘴和脸颊与第一帧逐像素一致，布布的汗滴在这一区域上方。
+            assert_eq!(
+                &pixels[100 * stride..154 * stride],
+                &watching[100 * stride..154 * stride]
+            );
+            assert_ne!(&pixels[174 * stride..], &watching[174 * stride..]);
+        }
+    }
 }

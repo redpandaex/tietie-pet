@@ -11,7 +11,7 @@ use gpui::{
     Context, MouseButton, MouseDownEvent, ObjectFit, ScrollWheelEvent, Window, div, img,
     prelude::*, px, rgb, size,
 };
-use tietie_core::{BearKind, BreakPose, Facing, TypingTier, WorkArea};
+use tietie_core::{BearKind, Facing, TypingTier, WorkArea};
 
 use crate::keyboard_ui::{KeyboardCache, KeyboardTheme, desk_snack, keyboard_metrics};
 use crate::platform::{
@@ -19,7 +19,7 @@ use crate::platform::{
     RawKeyboardMonitor,
 };
 use crate::sprites::SpriteCache;
-use crate::play::{self, Costume};
+use crate::play;
 use crate::state::{self, AppState};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
@@ -382,6 +382,7 @@ impl DuoTypingOverlayView {
         if self.click_through {
             return;
         }
+        cx.global_mut::<AppState>().play.breaks.wake_up();
         if let Some(cursor) = platform::cursor_pos_physical() {
             if let Some(handle) = self.native_handle {
                 let (area, dpi) = platform::work_area_for_window(handle);
@@ -577,8 +578,13 @@ impl Render for DuoTypingOverlayView {
 
         // 两只小熊各自 138px（不透明体宽约 105px），中心相距 122px 紧挨趴在宽版键盘后方
         let bear_size = (138.0 * self.scale).round();
-        let pair_half_span = 61.0 * self.scale;
         let win_cx = win_w * 0.5;
+        let games = &cx.global::<AppState>().play;
+        let (costume, tuck) = play::typing_pose(
+            games.costume((self.x + win_cx) * self.dpi_scale, snap.paper_elapsed),
+        );
+        // 收手机时两颗脑袋仍挨着，从共用原画的中心距滑回各自的键区。
+        let pair_half_span = (61.0 - 16.0 * tuck) * self.scale;
         let desk_recoil = snap.desk_recoil * 1.2 * self.scale;
         let kb_bottom = (shadow_pad_b - desk_recoil).max(2.0);
 
@@ -598,7 +604,7 @@ impl Render for DuoTypingOverlayView {
         let yier_torso_from_bottom = yier_h * (20.0 / 256.0);
         let bubu_torso_from_bottom = bubu_h * (20.0 / 256.0);
         let desk_top = kb_bottom + kb_m.total_height;
-        let kb_top_y = desk_top - 5.0 * self.scale;
+        let kb_top_y = desk_top - (5.0 - 4.0 * tuck) * self.scale;
 
         // 按键时向下轻拍（正脉冲降低 bottom），同侧回弹微抬，待机双熊错峰轻柔呼吸（无鬼畜抖动）
         let (yier_breath, bubu_breath) = match snap.tier {
@@ -621,23 +627,21 @@ impl Render for DuoTypingOverlayView {
 
         let opacity = if self.click_through { 0.74 } else { 1.0 };
 
-        let games = &cx.global::<AppState>().play;
         let hiding = games.hiding();
-        let costume = games.costume((self.x + win_cx) * self.dpi_scale, snap.paper_elapsed);
         let message = if hiding {
             games.hint().map(str::to_owned)
         } else {
             self.bubble.clone()
         };
         let figures = if let Some(pose) = costume {
-            let together = matches!(pose, Costume::Break(scene) if scene.pose == BreakPose::Phone);
-            let height = if together { 118.0 } else { 106.0 } * self.scale;
+            let together = pose.phone_scene();
+            let height = if together { 126.0 } else { 106.0 } * self.scale;
             div().absolute().left_0().right_0().bottom(px(desk_top - 3.0 * self.scale))
                 .flex().items_end().justify_center().gap(px(12.0 * self.scale)).opacity(opacity)
                 .when(!together && !hiding, |row| row.child(
-                    play::figure(&self.sprites.play, BearKind::Yier, pose, height, false)
+                    play::figure(&self.sprites, BearKind::Yier, pose, height, false)
                 ))
-                .child(play::figure(&self.sprites.play, BearKind::Bubu, pose, height, together))
+                .child(play::figure(&self.sprites, BearKind::Bubu, pose, height, together))
         } else {
             div().absolute().size_full().opacity(opacity)
                 .when(!hiding, |root| root.child(

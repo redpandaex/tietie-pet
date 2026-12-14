@@ -325,6 +325,21 @@ impl PetSimulation {
         }
     }
 
+    pub fn action_elapsed(&self) -> f32 {
+        self.state_elapsed
+    }
+
+    pub fn start_nap(&mut self) {
+        if matches!(self.action, PetAction::Drag | PetAction::Fall) {
+            return;
+        }
+        self.vx = 0.0;
+        self.bubble = None;
+        self.bubble_remaining = 0.0;
+        self.set_action(PetAction::Sleep);
+        self.next_decision_at = 5.0 + self.next_unit_f32() * 4.0;
+    }
+
     /// 轻点摸头 / 连续戳互动。
     pub fn on_pat(&mut self) {
         if matches!(self.action, PetAction::Drag | PetAction::Fall) {
@@ -512,8 +527,7 @@ impl PetSimulation {
                             2.4 + self.next_unit_f32() * 3.8
                         };
                     } else if roll > 0.86 {
-                        self.set_action(PetAction::Sleep);
-                        self.next_decision_at = 5.0 + self.next_unit_f32() * 4.0;
+                        self.start_nap();
                     } else {
                         self.state_elapsed = 0.0;
                         self.next_decision_at = 2.2 + self.next_unit_f32() * 2.8;
@@ -693,6 +707,26 @@ mod tests {
         }
         sim.on_pat();
         assert_eq!(sim.action, PetAction::Angry);
+    }
+
+    #[test]
+    fn napping_on_a_perch_stays_anchored_until_woken_or_picked_up() {
+        let mut sim = PetSimulation::new(
+            BearKind::Yier, WorkArea::default(), 400.0, PetConfig::default(),
+        );
+        let ledge = PerchSurface { left: 300.0, right: 960.0, top_y: 420.0 };
+        sim.dock_to_perch(ledge);
+        sim.start_nap();
+        sim.update_perch(PerchSurface { top_y: 475.0, ..ledge });
+        sim.step(0.016);
+        assert_eq!(sim.action, PetAction::Sleep);
+        assert_eq!(sim.y, sim.surface_floor_y());
+        sim.on_pat();
+        assert_eq!(sim.action, PetAction::Happy);
+        sim.start_nap();
+        sim.begin_drag();
+        sim.start_nap();
+        assert_eq!(sim.action, PetAction::Drag);
     }
 
     #[test]

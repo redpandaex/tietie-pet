@@ -37,6 +37,18 @@ impl BreakClock {
         self.manual = manual;
     }
 
+    pub fn start_nap(&mut self, now: Instant) {
+        self.current = Some((BreakPose::Yawn, now));
+        self.manual = true;
+        self.next_yawn = now + Duration::from_secs(12 * 60);
+    }
+
+    pub fn wake_up(&mut self) {
+        if matches!(self.current, Some((BreakPose::Yawn, _))) {
+            self.dismiss();
+        }
+    }
+
     pub fn dismiss(&mut self) {
         self.current = None;
     }
@@ -53,8 +65,8 @@ impl BreakClock {
             && idle < Duration::from_secs(30)
             && now >= self.next_yawn
         {
-            self.current = Some((BreakPose::Yawn, now));
-            self.next_yawn = now + Duration::from_secs(12 * 60);
+            self.start_nap(now);
+            self.manual = false;
         }
     }
 
@@ -86,6 +98,7 @@ impl BreakClock {
         let duration = match pose {
             BreakPose::Phone => f32::INFINITY,
             BreakPose::Caught => 1.1,
+            BreakPose::Yawn if self.manual => 8.0,
             BreakPose::Yawn => 4.2,
             BreakPose::Paper => 1.5,
         };
@@ -96,6 +109,24 @@ impl BreakClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_nap_can_be_woken_and_keeps_its_own_timeout() {
+        let mut clock = BreakClock::new(Instant::now());
+        let now = Instant::now();
+        clock.start_nap(now);
+        assert_eq!(
+            clock.scene(now + Duration::from_secs(6)).unwrap().pose,
+            BreakPose::Yawn
+        );
+        assert!(clock.scene(now + Duration::from_secs(8)).is_none());
+        clock.start_nap(now);
+        clock.wake_up();
+        assert!(clock.scene(now).is_none());
+        clock.start_phone(now, true);
+        clock.wake_up();
+        assert!(clock.watching_phone());
+    }
 
     #[test]
     fn idle_phone_hides_on_first_input_and_returns_to_work() {

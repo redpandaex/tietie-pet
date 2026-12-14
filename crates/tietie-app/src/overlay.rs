@@ -166,6 +166,13 @@ impl PetOverlayView {
         !self.typing_solo && self.sim.action == PetAction::Sleep
     }
 
+    pub fn start_nap(&mut self, cx: &mut Context<Self>) {
+        if self.can_play() {
+            self.sim.start_nap();
+            cx.notify();
+        }
+    }
+
     pub fn can_play(&self) -> bool {
         matches!(self.pointer, PointerState::Idle)
             && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall)
@@ -653,6 +660,7 @@ impl PetOverlayView {
         if self.click_through || self.paused_for_duo {
             return;
         }
+        cx.global_mut::<AppState>().play.breaks.wake_up();
         if let Some(cursor) = platform::cursor_pos_physical() {
             if let Some(handle) = self.native_handle {
                 let (area, scale) = platform::work_area_for_window(handle);
@@ -976,8 +984,12 @@ impl PetOverlayView {
             _ => 0.0,
         };
         let kb_bottom = (shadow_pad_b - desk_recoil).max(2.0);
+        let games = &cx.global::<AppState>().play;
+        let (costume, tuck) = play::typing_pose(
+            games.costume((self.sim.x + win_w * 0.5) * self.scale_factor, snap.paper_elapsed),
+        );
         let sprite_bottom = (kb_bottom + kb_m.total_height
-            - 4.0 * self.pet_scale
+            - (4.0 + 4.0 * tuck) * self.pet_scale
             - torso_from_bottom
             - press_down
             + breath)
@@ -989,11 +1001,9 @@ impl PetOverlayView {
         };
         let opacity = if self.click_through { 0.74 } else { 1.0 };
 
-        let games = &cx.global::<AppState>().play;
-        let costume = games.costume((self.sim.x + win_w * 0.5) * self.scale_factor, snap.paper_elapsed);
         let message = games.hint().map(str::to_owned).or_else(|| self.sim.bubble.clone());
         let bear = if let Some(pose) = costume {
-            play::figure(&self.sprites.play, self.kind, pose, 115.0 * self.pet_scale, false)
+            play::figure(&self.sprites, self.kind, pose, 115.0 * self.pet_scale, false)
         } else {
             div().ml(px(lean_px)).w(px(sprite_w)).h(px(sprite_h))
                 .child(img(frame_image).size_full().object_fit(ObjectFit::Contain))
@@ -1103,8 +1113,12 @@ impl Render for PetOverlayView {
         let bear = if let Some(pose) = costume {
             let together = games.sharing_phone();
             let height = win_size * if together { 0.59 } else { 0.63 };
-            play::figure(&self.sprites.play, self.kind, pose, height, together)
+            play::figure(&self.sprites, self.kind, pose, height, together)
                 .mb(px(self.sim.config.floor_overlap)).opacity(sprite_opacity)
+        } else if self.is_sleeping() {
+            play::sleeping(&self.sprites, self.kind, win_size * 0.68, self.sim.action_elapsed())
+                .mb(px(self.sim.config.floor_overlap))
+                .opacity(sprite_opacity)
         } else {
             div().w(px(sprite_w)).h(px(sprite_h)).mb(px(bottom_lift)).ml(px(sway_margin))
                 .opacity(sprite_opacity).flex().items_end().justify_center()
