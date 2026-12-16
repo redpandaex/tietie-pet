@@ -37,16 +37,34 @@ impl BreakClock {
         self.manual = manual;
     }
 
+    pub fn start_caught(&mut self, now: Instant) {
+        self.current = Some((BreakPose::Caught, now));
+        self.manual = false;
+        self.next_yawn = self.next_yawn.max(now + Duration::from_secs(60));
+    }
+
     pub fn start_nap(&mut self, now: Instant) {
         self.current = Some((BreakPose::Yawn, now));
         self.manual = true;
         self.next_yawn = now + Duration::from_secs(12 * 60);
     }
 
-    pub fn wake_up(&mut self) {
+    pub fn wake_up(&mut self) -> bool {
         if matches!(self.current, Some((BreakPose::Yawn, _))) {
             self.dismiss();
+            return true;
         }
+        false
+    }
+
+    pub fn is_napping(&self, now: Instant) -> bool {
+        matches!(
+            self.scene(now),
+            Some(BreakScene {
+                pose: BreakPose::Yawn,
+                ..
+            })
+        )
     }
 
     pub fn dismiss(&mut self) {
@@ -121,10 +139,11 @@ mod tests {
         );
         assert!(clock.scene(now + Duration::from_secs(8)).is_none());
         clock.start_nap(now);
-        clock.wake_up();
+        assert!(clock.is_napping(now));
+        assert!(clock.wake_up());
         assert!(clock.scene(now).is_none());
         clock.start_phone(now, true);
-        clock.wake_up();
+        assert!(!clock.wake_up());
         assert!(clock.watching_phone());
     }
 

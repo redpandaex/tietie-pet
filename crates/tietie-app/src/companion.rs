@@ -4,12 +4,13 @@
 //! - Tab 1「陪伴」：双熊头卡 + 2×2 四维状态 + 快捷投喂与互动 + 键盘/角色/桌面开关。
 //! - Tab 2「成长」：番茄钟 + 喝水提醒 + 性格与互动记录 + 羁绊里程碑 + 尺寸与静默偏好。
 
-use gpui::{
+use gpui_kit::{
     BoxShadow, Context, FontWeight, ObjectFit, Svg, Window, WindowControlArea, div, img,
     prelude::*, px, rgb, rgba, svg,
 };
-use tietie_core::{BearKind, BondLevel, BondUnlock, DisplayMode, SnackKind, TypingMode};
+use tietie_core::{BearKind, BondLevel, BondUnlock, DisplayMode, PackId, SnackKind, TypingMode};
 
+use crate::pocket;
 use crate::quick_menu::keyboard_facing_selector;
 use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ReminderRuntime};
@@ -28,10 +29,12 @@ const ICON_PAW: &[u8] = include_bytes!("../../../assets/icons/paw.svg");
 const ICON_MINIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.8 8.2h8.4"/></svg>"#;
 const ICON_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>"#;
 
-// 现代极简暖奶油色板
-const BG_WINDOW: u32 = 0xF7F0E8;
+// 现代极简暖奶油色板（窗口底色带轻度透明以透出 Win11 Mica 质感）
+const BG_WINDOW_MICA: u32 = 0xF7F0E8DC;
+const BG_TITLEBAR_MICA: u32 = 0xF7F0E8C6;
 const BG_CARD: u32 = 0xFFFCF8;
-const BG_HERO: u32 = 0xFDF2E8;
+const BG_CARD_FROST: u32 = 0xFFFCF8E6;
+const BG_HERO_FROST: u32 = 0xFDF2E8EB;
 const INK_PRIMARY: u32 = 0x3C2922;
 const INK_SECONDARY: u32 = 0x7E6659;
 const BORDER_SUBTLE: u32 = 0xE8DBD0;
@@ -81,26 +84,39 @@ impl Render for CompanionView {
 
         let active_tab = self.tab;
         let click_through = save.preferences.click_through;
+        let active_pack = save.preferences.active_pack;
+        let pocket_count = app.pocket.len();
+        let music = app.music_env.music_snapshot();
+        let env = app.music_env.env_snapshot();
 
         let body = match active_tab {
             CompanionTab::Care => {
                 render_care_tab(save, &app.sprites, app.duo_overlay.is_some()).into_any_element()
             }
-            CompanionTab::Growth => render_growth_tab(save, reminders).into_any_element(),
+            CompanionTab::Growth => {
+                render_growth_tab(save, reminders, pocket_count, &music, env).into_any_element()
+            }
         };
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_WINDOW))
+            .bg(rgba(BG_WINDOW_MICA))
             .text_color(rgb(INK_PRIMARY))
             .font_family("Microsoft YaHei UI")
-            .child(render_custom_titlebar(app_icon, reminders, click_through))
+            .child(render_custom_titlebar(
+                app_icon,
+                active_pack,
+                reminders,
+                click_through,
+            ))
             .child(
                 div()
+                    .id("companion-tab-body")
                     .flex_1()
                     .w_full()
+                    .overflow_y_scroll()
                     .px(px(16.0))
                     .pt(px(8.0))
                     .pb(px(14.0))
@@ -114,7 +130,6 @@ impl Render for CompanionView {
                             .p(px(3.0))
                             .gap(px(3.0))
                             .rounded(px(11.0))
-                            .rounded_smoothing(0.6)
                             .bg(rgb(TRACK_BG))
                             .border_1()
                             .border_color(rgb(TRACK_BORDER))
@@ -145,7 +160,8 @@ impl Render for CompanionView {
 }
 
 fn render_custom_titlebar(
-    app_icon: Option<std::sync::Arc<gpui::RenderImage>>,
+    app_icon: Option<std::sync::Arc<gpui_kit::RenderImage>>,
+    pack: PackId,
     reminders: ReminderRuntime,
     click_through: bool,
 ) -> impl IntoElement {
@@ -173,7 +189,7 @@ fn render_custom_titlebar(
         .w_full()
         .h(px(40.0))
         .px(px(12.0))
-        .bg(rgb(BG_WINDOW))
+        .bg(rgba(BG_TITLEBAR_MICA))
         .border_b_1()
         .border_color(rgb(DIVIDER))
         .flex()
@@ -208,7 +224,7 @@ fn render_custom_titlebar(
                         .line_height(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(INK_PRIMARY))
-                        .child("一二布布"),
+                        .child(pack.title()),
                 )
                 .when_some(status_pill, |bar, (label, bg, border, ink, mono)| {
                     bar.child(
@@ -275,11 +291,13 @@ fn render_care_tab(
 ) -> impl IntoElement {
     let growth = &save.growth;
     let prefs = &save.preferences;
+    let pack = prefs.active_pack;
+    let solo = pack.is_solo();
     let bond = growth.bond_level();
     let click_through = prefs.click_through;
     let patrol_enabled = prefs.patrol_enabled;
-    let display_mode = prefs.display_mode;
-    let typing_mode = prefs.typing_mode;
+    let display_mode = pack.effective_display_mode(prefs.display_mode);
+    let typing_mode = pack.effective_typing_mode(prefs.typing_mode);
 
     let mood_subtitle = if duo_active {
         "正在贴贴中~"
@@ -306,12 +324,11 @@ fn render_care_tab(
                 .px(px(14.0))
                 .py(px(11.0))
                 .rounded(px(16.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_HERO))
+                .bg(rgba(BG_HERO_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .shadow(vec![
-                    BoxShadow::new(px(0.0), px(2.0), rgba(0x3C29220D)).blur_radius(px(6.0)),
+                    BoxShadow::new(px(0.0), px(2.0), rgba(0x3C29220D).into()).blur_radius(px(6.0)),
                 ])
                 .flex()
                 .flex_col()
@@ -332,7 +349,7 @@ fn render_care_tab(
                                         .line_height(px(23.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(INK_PRIMARY))
-                                        .child("一二 & 布布"),
+                                        .child(pack.title()),
                                 )
                                 .child(
                                     div()
@@ -347,8 +364,16 @@ fn render_care_tab(
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(avatar_tile(sprites.portrait(BearKind::Yier), 0xF9DED3))
-                                .child(avatar_tile(sprites.portrait(BearKind::Bubu), 0xEEDACA)),
+                                .child(avatar_tile(
+                                    sprites.portrait(BearKind::Yier),
+                                    pack.avatar_tile_bg(BearKind::Yier),
+                                ))
+                                .when(!solo, |row| {
+                                    row.child(avatar_tile(
+                                        sprites.portrait(BearKind::Bubu),
+                                        pack.avatar_tile_bg(BearKind::Bubu),
+                                    ))
+                                }),
                         ),
                 )
                 .child(
@@ -469,29 +494,54 @@ fn render_care_tab(
                             ICON_PAW,
                             state::pat_visible_bears,
                         ))
-                        .when(display_mode == DisplayMode::Dual && !duo_active, |row| {
+                        .when(!solo && display_mode == DisplayMode::Dual && !duo_active, |row| {
                             row.child(secondary_action_button(
                                 "care-duo-hug",
-                                "双熊抱抱",
+                                "贴贴抱抱",
                                 ICON_HEART,
                                 state::trigger_duo_hug,
                             ))
                         }),
                 ),
         )
-        // 4. 聚合桌面控制卡（键盘 / 角色 / 穿透 / 漫步）
+        // 4. 聚合桌面控制卡（形象 / 键盘 / 显示 / 穿透 / 漫步）
         .child(
             div()
                 .w_full()
                 .p(px(11.0))
                 .rounded(px(15.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_CARD))
+                .bg(rgba(BG_CARD_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
+                .child(control_row(
+                    "形象",
+                    div()
+                        .flex_1()
+                        .h(px(32.0))
+                        .p(px(2.5))
+                        .gap(px(2.5))
+                        .rounded(px(9.5))
+                        .bg(rgb(TRACK_BG))
+                        .border_1()
+                        .border_color(rgb(TRACK_BORDER))
+                        .flex()
+                        .children(
+                            [
+                                ("pack-yier-bubu", "一二布布", PackId::YierBubu),
+                                ("pack-lulu-lumei", "噜噜噜妹", PackId::LuluLumei),
+                                ("pack-nailong", "奶龙", PackId::Nailong),
+                                ("pack-maltese", "线条小狗", PackId::Maltese),
+                            ]
+                            .map(|(id, label, p)| {
+                                track_segment(id, label, pack == p, 11.0, 7.0, false, move |cx| {
+                                    state::set_active_pack(p, cx)
+                                })
+                            }),
+                        ),
+                ))
                 .child(control_row(
                     "键盘",
                     div()
@@ -504,59 +554,73 @@ fn render_care_tab(
                         .border_1()
                         .border_color(rgb(TRACK_BORDER))
                         .flex()
-                        .child(typing_mode_segment(
-                            "typing-off",
-                            "关闭",
-                            typing_mode == TypingMode::Off,
-                            TypingMode::Off,
-                        ))
-                        .child(typing_mode_segment(
-                            "typing-solo",
-                            "单熊",
-                            typing_mode == TypingMode::Solo,
-                            TypingMode::Solo,
-                        ))
-                        .child(typing_mode_segment(
-                            "typing-duo",
-                            "双熊",
-                            typing_mode == TypingMode::DuoShared,
-                            TypingMode::DuoShared,
-                        )),
+                        .children(if solo {
+                            vec![
+                                ("typing-off", "关闭", TypingMode::Off),
+                                ("typing-solo", "单宠键盘", TypingMode::Solo),
+                            ]
+                        } else {
+                            vec![
+                                ("typing-off", "关闭", TypingMode::Off),
+                                ("typing-solo", "单宠", TypingMode::Solo),
+                                ("typing-duo", "双宠", TypingMode::DuoShared),
+                            ]
+                        }
+                        .into_iter()
+                        .map(|(id, label, mode)| {
+                            track_segment(id, label, typing_mode == mode, 12.0, 7.0, false, move |cx| {
+                                state::set_typing_mode(mode, cx)
+                            })
+                        })),
                 ))
                 .when(typing_mode.is_active(), |card| {
                     card.child(control_row("朝向", keyboard_facing_selector(prefs.keyboard_facing)))
                 })
-                .child(control_row(
-                    "角色",
-                    div()
-                        .flex_1()
-                        .h(px(32.0))
-                        .p(px(2.5))
-                        .gap(px(2.5))
-                        .rounded(px(9.5))
-                        .bg(rgb(TRACK_BG))
-                        .border_1()
-                        .border_color(rgb(TRACK_BORDER))
-                        .flex()
-                        .child(mode_segment(
-                            "mode-dual",
-                            "双熊",
-                            display_mode == DisplayMode::Dual,
-                            DisplayMode::Dual,
-                        ))
-                        .child(mode_segment(
-                            "mode-yier",
-                            "一二",
-                            display_mode == DisplayMode::YierOnly,
-                            DisplayMode::YierOnly,
-                        ))
-                        .child(mode_segment(
-                            "mode-bubu",
-                            "布布",
-                            display_mode == DisplayMode::BubuOnly,
-                            DisplayMode::BubuOnly,
-                        )),
-                ))
+                .when(!solo, |card| {
+                    card.child(control_row(
+                        "显示",
+                        div()
+                            .flex_1()
+                            .h(px(32.0))
+                            .p(px(2.5))
+                            .gap(px(2.5))
+                            .rounded(px(9.5))
+                            .bg(rgb(TRACK_BG))
+                            .border_1()
+                            .border_color(rgb(TRACK_BORDER))
+                            .flex()
+                            .children(
+                                [
+                                    (
+                                        "mode-dual",
+                                        pack.mode_short_label(DisplayMode::Dual),
+                                        DisplayMode::Dual,
+                                    ),
+                                    (
+                                        "mode-yier",
+                                        pack.mode_short_label(DisplayMode::YierOnly),
+                                        DisplayMode::YierOnly,
+                                    ),
+                                    (
+                                        "mode-bubu",
+                                        pack.mode_short_label(DisplayMode::BubuOnly),
+                                        DisplayMode::BubuOnly,
+                                    ),
+                                ]
+                                .map(|(id, label, mode)| {
+                                    track_segment(
+                                        id,
+                                        label,
+                                        display_mode == mode,
+                                        12.0,
+                                        7.0,
+                                        false,
+                                        move |cx| state::set_display_mode(mode, cx),
+                                    )
+                                }),
+                            ),
+                    ))
+                })
                 .child(div().w_full().h(px(1.0)).bg(rgb(DIVIDER)))
                 .child(
                     div()
@@ -613,6 +677,9 @@ fn render_care_tab(
 fn render_growth_tab(
     save: &tietie_memory::SaveState,
     reminders: ReminderRuntime,
+    pocket_count: usize,
+    music: &tietie_core::MusicBeatSnapshot,
+    env: tietie_core::DesktopEnvSnapshot,
 ) -> impl IntoElement {
     let growth = &save.growth;
     let prefs = &save.preferences;
@@ -633,89 +700,120 @@ fn render_growth_tab(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        // 1. 番茄钟卡（去说明小字、去重复徽章）
+        // 1. 番茄钟卡（支持 15 / 25 / 45 分档位切换）
         .child(
             div()
                 .w_full()
                 .px(px(14.0))
-                .py(px(11.0))
+                .py(px(10.0))
                 .rounded(px(15.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_HERO))
+                .bg(rgba(BG_HERO_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
+                .gap(px(7.0))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(icon(ICON_FOCUS, ACCENT).size(px(15.0)))
+                                .flex_col()
+                                .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(INK_SECONDARY))
-                                        .child("番茄钟"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(icon(ICON_FOCUS, ACCENT).size(px(15.0)))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(INK_SECONDARY))
+                                                .child("番茄钟"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(26.0))
+                                        .line_height(px(30.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .child(format_mm_ss(reminders.pomodoro_remaining_secs)),
                                 ),
                         )
                         .child(
                             div()
-                                .font_family("Consolas")
-                                .text_size(px(26.0))
-                                .line_height(px(30.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(INK_PRIMARY))
-                                .child(format_mm_ss(reminders.pomodoro_remaining_secs)),
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .w(px(96.0))
+                                .child(
+                                    div()
+                                        .id("pomodoro-toggle")
+                                        .h(px(30.0))
+                                        .rounded(px(9.5))
+                                        .bg(rgb(ACCENT))
+                                        .text_color(rgb(BG_CARD))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                                        .on_click(|_, _, cx| cx.defer(state::toggle_pomodoro))
+                                        .child(reminders.pomodoro_action(prefs.pomodoro_mins)),
+                                )
+                                .child(
+                                    div()
+                                        .id("pomodoro-reset")
+                                        .h(px(22.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(BG_CARD))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .text_color(rgb(INK_SECONDARY))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                        .on_click(|_, _, cx| cx.defer(state::reset_pomodoro))
+                                        .child("重置"),
+                                ),
                         ),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .h(px(26.0))
+                        .p(px(2.0))
+                        .gap(px(2.5))
+                        .rounded(px(8.5))
+                        .bg(rgb(TRACK_BG))
+                        .border_1()
+                        .border_color(rgb(TRACK_BORDER))
                         .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .w(px(96.0))
-                        .child(
-                            div()
-                                .id("pomodoro-toggle")
-                                .h(px(32.0))
-                                .rounded(px(9.5))
-                                .bg(rgb(ACCENT))
-                                .text_color(rgb(BG_CARD))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-                                .on_click(|_, _, cx| cx.defer(state::toggle_pomodoro))
-                                .child(reminders.pomodoro_action(prefs.pomodoro_mins)),
-                        )
-                        .child(
-                            div()
-                                .id("pomodoro-reset")
-                                .h(px(24.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(BG_CARD))
-                                .border_1()
-                                .border_color(rgb(BORDER_SUBTLE))
-                                .text_color(rgb(INK_SECONDARY))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .on_click(|_, _, cx| cx.defer(state::reset_pomodoro))
-                                .child("重置"),
+                        .children(
+                            [("pomo-15", "15分", 15), ("pomo-25", "25分", 25), ("pomo-45", "45分", 45)]
+                                .map(|(id, label, mins)| {
+                                    track_segment(
+                                        id,
+                                        label,
+                                        prefs.pomodoro_mins == mins,
+                                        11.0,
+                                        6.5,
+                                        false,
+                                        move |cx| state::set_pomodoro_mins(mins, cx),
+                                    )
+                                }),
                         ),
                 ),
         )
@@ -724,10 +822,9 @@ fn render_growth_tab(
             div()
                 .w_full()
                 .px(px(13.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .rounded(px(14.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_CARD))
+                .bg(rgba(BG_CARD_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .flex()
@@ -756,7 +853,7 @@ fn render_growth_tab(
                 .child(
                     div()
                         .w_full()
-                        .h(px(29.0))
+                        .h(px(28.0))
                         .p(px(2.0))
                         .gap(px(2.5))
                         .rounded(px(9.0))
@@ -764,25 +861,25 @@ fn render_growth_tab(
                         .border_1()
                         .border_color(rgb(TRACK_BORDER))
                         .flex()
-                        .child(water_pill("water-0", "关闭", 0, prefs.water_reminder_mins == 0))
-                        .child(water_pill(
-                            "water-30",
-                            "30分",
-                            30,
-                            prefs.water_reminder_mins == 30,
-                        ))
-                        .child(water_pill(
-                            "water-45",
-                            "45分",
-                            45,
-                            prefs.water_reminder_mins == 45,
-                        ))
-                        .child(water_pill(
-                            "water-60",
-                            "60分",
-                            60,
-                            prefs.water_reminder_mins == 60,
-                        )),
+                        .children(
+                            [
+                                ("water-0", "关闭", 0),
+                                ("water-30", "30分", 30),
+                                ("water-45", "45分", 45),
+                                ("water-60", "60分", 60),
+                            ]
+                            .map(|(id, label, mins)| {
+                                track_segment(
+                                    id,
+                                    label,
+                                    prefs.water_reminder_mins == mins,
+                                    11.5,
+                                    7.0,
+                                    false,
+                                    move |cx| state::set_water_reminder_mins(mins, cx),
+                                )
+                            }),
+                        ),
                 ),
         )
         // 3. 性格与互动记录
@@ -790,10 +887,9 @@ fn render_growth_tab(
             div()
                 .w_full()
                 .px(px(13.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .rounded(px(14.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_CARD))
+                .bg(rgba(BG_CARD_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .flex()
@@ -859,10 +955,9 @@ fn render_growth_tab(
             div()
                 .w_full()
                 .px(px(13.0))
-                .py(px(9.5))
+                .py(px(9.0))
                 .rounded(px(14.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_CARD))
+                .bg(rgba(BG_CARD_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .flex()
@@ -941,15 +1036,14 @@ fn render_growth_tab(
             div()
                 .w_full()
                 .px(px(13.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .rounded(px(14.0))
-                .rounded_smoothing(0.6)
-                .bg(rgb(BG_CARD))
+                .bg(rgba(BG_CARD_FROST))
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .child(
                     div()
                         .flex()
@@ -965,7 +1059,7 @@ fn render_growth_tab(
                         .child(
                             div()
                                 .w(px(228.0))
-                                .h(px(28.0))
+                                .h(px(27.0))
                                 .p(px(2.0))
                                 .gap(px(2.0))
                                 .rounded(px(8.5))
@@ -973,10 +1067,25 @@ fn render_growth_tab(
                                 .border_1()
                                 .border_color(rgb(TRACK_BORDER))
                                 .flex()
-                                .child(scale_pill("scale-75", "75%", 0.75, prefs.scale))
-                                .child(scale_pill("scale-100", "100%", 1.0, prefs.scale))
-                                .child(scale_pill("scale-125", "125%", 1.25, prefs.scale))
-                                .child(scale_pill("scale-150", "150%", 1.5, prefs.scale)),
+                                .children(
+                                    [
+                                        ("scale-75", "75%", 0.75),
+                                        ("scale-100", "100%", 1.0),
+                                        ("scale-125", "125%", 1.25),
+                                        ("scale-150", "150%", 1.5),
+                                    ]
+                                    .map(|(id, label, s)| {
+                                        track_segment(
+                                            id,
+                                            label,
+                                            (prefs.scale - s).abs() < 0.05,
+                                            11.0,
+                                            6.5,
+                                            true,
+                                            move |cx| state::set_pet_scale(s, cx),
+                                        )
+                                    }),
+                                ),
                         ),
                 )
                 .child(
@@ -994,7 +1103,7 @@ fn render_growth_tab(
                         .child(
                             div()
                                 .w(px(228.0))
-                                .h(px(28.0))
+                                .h(px(27.0))
                                 .p(px(2.0))
                                 .gap(px(2.0))
                                 .rounded(px(8.5))
@@ -1002,10 +1111,144 @@ fn render_growth_tab(
                                 .border_1()
                                 .border_color(rgb(TRACK_BORDER))
                                 .flex()
-                                .child(sweat_pill("sweat-15", "15秒", 15, prefs.typing_sweat_secs))
-                                .child(sweat_pill("sweat-30", "30秒", 30, prefs.typing_sweat_secs))
-                                .child(sweat_pill("sweat-60", "60秒", 60, prefs.typing_sweat_secs))
-                                .child(sweat_pill("sweat-0", "关闭", 0, prefs.typing_sweat_secs)),
+                                .children(
+                                    [
+                                        ("sweat-15", "15秒", 15),
+                                        ("sweat-30", "30秒", 30),
+                                        ("sweat-60", "60秒", 60),
+                                        ("sweat-0", "关闭", 0),
+                                    ]
+                                    .map(|(id, label, secs)| {
+                                        track_segment(
+                                            id,
+                                            label,
+                                            prefs.typing_sweat_secs == secs,
+                                            11.0,
+                                            6.5,
+                                            false,
+                                            move |cx| state::set_typing_sweat_secs(secs, cx),
+                                        )
+                                    }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-music-groove")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(|_, _, cx| {
+                            cx.defer(|cx| {
+                                let next =
+                                    !cx.global::<AppState>().save.preferences.music_groove_enabled;
+                                state::set_music_groove_enabled(next, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .child("音乐踩点律动"),
+                                )
+                                .when_some(
+                                    music.active.then(|| music.track_label()).flatten(),
+                                    |row, title| {
+                                        row.child(
+                                            div()
+                                                .max_w(px(150.0))
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(ACCENT))
+                                                .child(format!("♪ {title}")),
+                                        )
+                                    },
+                                ),
+                        )
+                        .child(switch_pill(prefs.music_groove_enabled)),
+                )
+                .child(
+                    div()
+                        .id("toggle-env-awareness")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(|_, _, cx| {
+                            cx.defer(|cx| {
+                                let next =
+                                    !cx.global::<AppState>().save.preferences.env_awareness_enabled;
+                                state::set_env_awareness_enabled(next, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .child("桌面环境共鸣"),
+                                )
+                                .when(prefs.env_awareness_enabled, |row| {
+                                    let status = if env.overheating {
+                                        format!("CPU {:.0}% 热", env.cpu_percent)
+                                    } else if let Some(pct) = env.battery_percent {
+                                        format!("CPU {:.0}% · 电 {pct}%", env.cpu_percent)
+                                    } else {
+                                        format!("CPU {:.0}%", env.cpu_percent)
+                                    };
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(INK_SECONDARY))
+                                            .child(status),
+                                    )
+                                }),
+                        )
+                        .child(switch_pill(prefs.env_awareness_enabled)),
+                )
+                .child(
+                    div()
+                        .id("open-pocket-from-panel")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(|_, _, cx| cx.defer(pocket::toggle_pocket_window))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(INK_PRIMARY))
+                                .child("随身中转兜（拖文件给小熊）"),
+                        )
+                        .child(
+                            div()
+                                .px(px(9.0))
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(rgb(BG_SELECTED))
+                                .border_1()
+                                .border_color(rgb(BORDER_SELECTED))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ACCENT))
+                                .child(if pocket_count > 0 {
+                                    format!("打开 ({pocket_count})")
+                                } else {
+                                    "打开".to_string()
+                                }),
                         ),
                 )
                 .child(
@@ -1055,7 +1298,7 @@ fn tab_pill(
     label: &'static str,
     active: bool,
     pulse_dot: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -1094,8 +1337,7 @@ fn snack_button(id: &'static str, snack: SnackKind, sprites: &SpriteCache) -> im
         .h(px(36.0))
         .px(px(8.0))
         .rounded(px(11.0))
-        .rounded_smoothing(0.6)
-        .bg(rgb(BG_CARD))
+        .bg(rgba(BG_CARD_FROST))
         .border_1()
         .border_color(rgb(BORDER_SUBTLE))
         .text_color(rgb(INK_PRIMARY))
@@ -1121,7 +1363,7 @@ fn secondary_action_button(
     id: &'static str,
     label: &'static str,
     icon_bytes: &'static [u8],
-    action: fn(&mut gpui::App),
+    action: fn(&mut gpui_kit::App),
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -1129,8 +1371,7 @@ fn secondary_action_button(
         .h(px(34.0))
         .px(px(10.0))
         .rounded(px(11.0))
-        .rounded_smoothing(0.6)
-        .bg(rgb(BG_CARD))
+        .bg(rgba(BG_CARD_FROST))
         .border_1()
         .border_color(rgb(BORDER_SUBTLE))
         .text_color(rgb(INK_PRIMARY))
@@ -1150,88 +1391,26 @@ fn secondary_action_button(
         )
 }
 
-fn water_pill(id: &'static str, label: &'static str, mins: u32, active: bool) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .rounded(px(7.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.5))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .bg(rgb(if active { BG_CARD } else { TRACK_BG }))
-        .border_1()
-        .border_color(rgb(if active { BORDER_SELECTED } else { TRACK_BG }))
-        .text_color(rgb(if active { ACCENT } else { INK_SECONDARY }))
-        .hover(move |s| {
-            s.bg(rgb(if active { BG_CARD } else { BG_HOVER }))
-        })
-        .on_click(move |_, _, cx| {
-            cx.defer(move |cx| state::set_water_reminder_mins(mins, cx));
-        })
-        .child(label)
-}
-
-fn scale_pill(
+fn track_segment(
     id: &'static str,
     label: &'static str,
-    target_scale: f32,
-    current_scale: f32,
+    active: bool,
+    font_size: f32,
+    radius: f32,
+    mono: bool,
+    on_click: impl Fn(&mut gpui_kit::App) + Copy + 'static,
 ) -> impl IntoElement {
-    let active = (current_scale - target_scale).abs() < 0.05;
     div()
         .id(id)
         .flex_1()
         .h_full()
-        .rounded(px(6.5))
+        .rounded(px(radius))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
-        .font_family("Consolas")
-        .text_size(px(11.0))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .bg(rgb(if active { BG_CARD } else { TRACK_BG }))
-        .border_1()
-        .border_color(rgb(if active { BORDER_SELECTED } else { TRACK_BG }))
-        .text_color(rgb(if active { ACCENT } else { INK_SECONDARY }))
-        .hover(move |s| {
-            s.bg(rgb(if active { BG_CARD } else { BG_HOVER }))
-        })
-        .on_click(move |_, _, cx| {
-            cx.defer(move |cx| state::set_pet_scale(target_scale, cx));
-        })
-        .child(label)
-}
-
-fn sweat_pill(
-    id: &'static str,
-    label: &'static str,
-    target_secs: u32,
-    current_secs: u32,
-) -> impl IntoElement {
-    let active = current_secs == target_secs;
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .rounded(px(6.5))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.0))
+        .when(mono, |el| el.font_family("Consolas"))
+        .text_size(px(font_size))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -1242,9 +1421,7 @@ fn sweat_pill(
         .border_color(rgb(if active { BORDER_SELECTED } else { TRACK_BG }))
         .text_color(rgb(if active { ACCENT } else { INK_SECONDARY }))
         .hover(move |s| s.bg(rgb(if active { BG_CARD } else { BG_HOVER })))
-        .on_click(move |_, _, cx| {
-            cx.defer(move |cx| state::set_typing_sweat_secs(target_secs, cx));
-        })
+        .on_click(move |_, _, cx| cx.defer(on_click))
         .child(label)
 }
 
@@ -1281,12 +1458,11 @@ fn icon(bytes: &[u8], color: u32) -> Svg {
     svg().data(bytes).size(px(18.0)).text_color(rgb(color))
 }
 
-fn avatar_tile(portrait: std::sync::Arc<gpui::RenderImage>, bg_hex: u32) -> impl IntoElement {
+fn avatar_tile(portrait: std::sync::Arc<gpui_kit::RenderImage>, bg_hex: u32) -> impl IntoElement {
     div()
         .size(px(46.0))
         .p(px(2.5))
         .rounded(px(13.0))
-        .rounded_smoothing(0.6)
         .bg(rgb(bg_hex))
         .border_1()
         .border_color(rgb(BORDER_SUBTLE))
@@ -1307,7 +1483,7 @@ fn meter(fraction: f32, fill: u32, height: f32) -> impl IntoElement {
         .child(
             div()
                 .h_full()
-                .w(gpui::relative(fraction.clamp(0.0, 1.0)))
+                .w(gpui_kit::relative(fraction.clamp(0.0, 1.0)))
                 .rounded_full()
                 .bg(rgb(fill)),
         )
@@ -1328,8 +1504,7 @@ fn vital_card(
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(13.0))
-        .rounded_smoothing(0.6)
-        .bg(rgb(BG_CARD))
+        .bg(rgba(BG_CARD_FROST))
         .border_1()
         .border_color(rgb(BORDER_SUBTLE))
         .flex()
@@ -1375,86 +1550,6 @@ fn vital_card(
         .child(meter(clamped / 100.0, fill_color, 4.0))
 }
 
-fn mode_segment(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    mode: DisplayMode,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .rounded(px(7.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.0))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .border_1()
-        .border_color(if active {
-            rgb(BORDER_SELECTED)
-        } else {
-            rgb(TRACK_BG)
-        })
-        .bg(if active { rgb(BG_CARD) } else { rgb(TRACK_BG) })
-        .text_color(if active {
-            rgb(ACCENT)
-        } else {
-            rgb(INK_SECONDARY)
-        })
-        .hover(move |s| s.bg(rgb(if active { BG_CARD } else { BG_HOVER })))
-        .on_click(move |_, _, cx| {
-            cx.defer(move |cx| state::set_display_mode(mode, cx));
-        })
-        .child(label)
-}
-
-fn typing_mode_segment(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    mode: TypingMode,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .rounded(px(7.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.0))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .border_1()
-        .border_color(if active {
-            rgb(BORDER_SELECTED)
-        } else {
-            rgb(TRACK_BG)
-        })
-        .bg(if active { rgb(BG_CARD) } else { rgb(TRACK_BG) })
-        .text_color(if active {
-            rgb(ACCENT)
-        } else {
-            rgb(INK_SECONDARY)
-        })
-        .hover(move |s| s.bg(rgb(if active { BG_CARD } else { BG_HOVER })))
-        .on_click(move |_, _, cx| {
-            cx.defer(move |cx| state::set_typing_mode(mode, cx));
-        })
-        .child(label)
-}
-
 fn switch_pill(enabled: bool) -> impl IntoElement {
     div()
         .w(px(34.0))
@@ -1474,7 +1569,7 @@ fn toggle_row_button(
     label: &'static str,
     icon_bytes: &'static [u8],
     enabled: bool,
-    action: fn(&mut gpui::App),
+    action: fn(&mut gpui_kit::App),
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -1524,7 +1619,7 @@ fn utility_button(
     icon_bytes: &'static [u8],
     ink_color: u32,
     hover_bg: u32,
-    action: fn(&mut gpui::App),
+    action: fn(&mut gpui_kit::App),
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -1532,8 +1627,7 @@ fn utility_button(
         .h(px(34.0))
         .px(px(10.0))
         .rounded(px(11.0))
-        .rounded_smoothing(0.6)
-        .bg(rgb(BG_CARD))
+        .bg(rgba(BG_CARD_FROST))
         .border_1()
         .border_color(rgb(BORDER_SUBTLE))
         .text_color(rgb(ink_color))

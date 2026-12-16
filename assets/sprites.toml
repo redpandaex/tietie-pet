@@ -112,6 +112,21 @@ frames = [
     "sprites/yier/type_sweat_05.png",
 ]
 
+[characters.yier.clips.dance]
+fps = 8.0
+looping = true
+frames = ["sprites/yier/dance.gif"]
+
+[characters.yier.clips.hot]
+fps = 6.0
+looping = true
+frames = ["sprites/yier/hot.gif"]
+
+[characters.yier.clips.hold]
+fps = 6.0
+looping = true
+frames = ["sprites/yier/hold.gif"]
+
 [characters.bubu]
 display_name = "布布"
 species = "brown_bear"
@@ -216,6 +231,21 @@ frames = [
     "sprites/bubu/type_sweat_05.png",
 ]
 
+[characters.bubu.clips.dance]
+fps = 8.0
+looping = true
+frames = ["sprites/bubu/dance.gif"]
+
+[characters.bubu.clips.hot]
+fps = 6.0
+looping = true
+frames = ["sprites/bubu/hot.gif"]
+
+[characters.bubu.clips.hold]
+fps = 6.0
+looping = true
+frames = ["sprites/bubu/hold.gif"]
+
 [duo.clips.hug]
 fps = 3.5
 looping = true
@@ -242,28 +272,10 @@ frames = [
     "sprites/duo/snack_04.png",
 ]
 
-[duo.clips.type_normal]
-fps = 1.0
-looping = false
+[duo.clips.dance]
+fps = 8.0
+looping = true
 canvas_width = 384
 canvas_height = 256
 baseline_y = 236
-frames = [
-    "sprites/duo/type_normal_01.png",
-    "sprites/duo/type_normal_02.png",
-    "sprites/duo/type_normal_03.png",
-    "sprites/duo/type_normal_04.png",
-]
-
-[duo.clips.type_sweat]
-fps = 1.0
-looping = false
-canvas_width = 384
-canvas_height = 256
-baseline_y = 236
-frames = [
-    "sprites/duo/type_sweat_01.png",
-    "sprites/duo/type_sweat_02.png",
-    "sprites/duo/type_sweat_03.png",
-    "sprites/duo/type_sweat_04.png",
-]
+frames = ["sprites/duo/dance.gif"]

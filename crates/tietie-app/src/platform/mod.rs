@@ -3,14 +3,104 @@
 use tietie_core::WorkArea;
 
 #[cfg(target_os = "windows")]
+mod music_env;
+#[cfg(target_os = "windows")]
 mod raw_keyboard;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_files;
+#[cfg(target_os = "windows")]
+mod windows_tray;
 
+#[cfg(target_os = "windows")]
+pub use music_env::MusicEnvMonitor;
 #[cfg(target_os = "windows")]
 pub use raw_keyboard::RawKeyboardMonitor;
 #[cfg(target_os = "windows")]
 pub use windows::{find_hiding_window, idle_duration, local_hour};
+#[cfg(target_os = "windows")]
+pub use windows_files::{
+    copy_paths_to_clipboard, is_shift_key_down, reveal_in_explorer, send_paths_to_recycle_bin,
+    start_outbound_file_drag,
+};
+#[cfg(target_os = "windows")]
+pub use windows_tray::NativeTray;
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone)]
+pub struct MusicEnvMonitor;
+
+#[cfg(not(target_os = "windows"))]
+impl MusicEnvMonitor {
+    pub fn start(_music_enabled: bool, _env_enabled: bool) -> Self {
+        Self
+    }
+
+    pub fn set_music_enabled(&self, _enabled: bool) {}
+
+    pub fn set_env_enabled(&self, _enabled: bool) {}
+
+    pub fn music_snapshot(&self) -> tietie_core::MusicBeatSnapshot {
+        tietie_core::MusicBeatSnapshot::default()
+    }
+
+    pub fn env_snapshot(&self) -> tietie_core::DesktopEnvSnapshot {
+        tietie_core::DesktopEnvSnapshot::default()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_shift_key_down() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn send_paths_to_recycle_bin(_paths: &[std::path::PathBuf]) -> anyhow::Result<usize> {
+    Ok(0)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn copy_paths_to_clipboard(_paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn reveal_in_explorer(_path: &std::path::Path) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_outbound_file_drag(_paths: &[std::path::PathBuf]) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone)]
+pub struct NativeTray;
+
+#[cfg(not(target_os = "windows"))]
+impl NativeTray {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        _icon_rgba: Vec<u8>,
+        _icon_width: u32,
+        _icon_height: u32,
+        _tooltip: impl Into<String>,
+        _activate_action: impl gpui_kit::Action,
+        _menu_builder: impl Fn(&mut gpui_kit::App) -> Vec<gpui_kit::MenuItem> + 'static,
+        _on_unlock: impl Fn(&mut gpui_kit::App) + 'static,
+        _cx: &mut gpui_kit::App,
+    ) -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn refresh_menu(&self, _cx: &mut gpui_kit::App) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn close(&self, _cx: &mut gpui_kit::App) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn idle_duration() -> Option<std::time::Duration> {
@@ -23,7 +113,12 @@ pub fn local_hour() -> u16 {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn find_hiding_window(_fraction: f32, _headroom: f32) -> Option<DockedWindowTarget> {
+pub fn find_hiding_window(
+    _fraction: f32,
+    _headroom: f32,
+    _seed: u32,
+    _avoid_hwnd: Option<NativeWindowHandle>,
+) -> Option<DockedWindowTarget> {
     None
 }
 #[cfg(target_os = "windows")]
@@ -104,24 +199,24 @@ pub enum DockedWindowStatus {
 }
 
 #[cfg(target_os = "windows")]
-pub fn extract_native_handle(window: &gpui::Window) -> Option<NativeWindowHandle> {
+pub fn extract_native_handle(window: &gpui_kit::Window) -> Option<NativeWindowHandle> {
     imp::extract_native_handle(window)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn extract_native_handle(_window: &gpui::Window) -> Option<NativeWindowHandle> {
+pub fn extract_native_handle(_window: &gpui_kit::Window) -> Option<NativeWindowHandle> {
     None
 }
 
-/// GPUI-CE 0.3.0 的 Windows 激活路径会模拟 Alt，优先请求正常的前台切换。
-pub fn activate_control_window(window: &mut gpui::Window) {
+/// 优先请求正常的前台切换，减少异常窗口激活闪烁。
+pub fn activate_control_window(window: &mut gpui_kit::Window) {
     #[cfg(target_os = "windows")]
     if let Some(handle) = extract_native_handle(window)
         && imp::try_activate_control_window(handle)
     {
         return;
     }
-    window.activate();
+    window.activate_window();
 }
 
 #[cfg(target_os = "windows")]
@@ -143,17 +238,17 @@ pub fn configure_quick_menu_window(_handle: NativeWindowHandle) {}
 #[cfg(target_os = "windows")]
 pub fn configure_companion_window(
     handle: NativeWindowHandle,
-    icon_rgba: &[u8],
+    load_icon_rgba: impl FnOnce() -> Vec<u8>,
     icon_width: u32,
     icon_height: u32,
 ) {
-    imp::configure_companion_window(handle, icon_rgba, icon_width, icon_height);
+    imp::configure_companion_window(handle, load_icon_rgba, icon_width, icon_height);
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn configure_companion_window(
     _handle: NativeWindowHandle,
-    _icon_rgba: &[u8],
+    _load_icon_rgba: impl FnOnce() -> Vec<u8>,
     _icon_width: u32,
     _icon_height: u32,
 ) {

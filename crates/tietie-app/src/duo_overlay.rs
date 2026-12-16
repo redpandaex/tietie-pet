@@ -5,8 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{
-    Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb,
+use gpui_kit::{
+    Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use tietie_assets::FramePlayer;
 use tietie_core::{DuoSceneKind, Facing, SnackKind};
@@ -40,6 +40,7 @@ impl DuoOverlayView {
         click_through: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let bubble = sprites.pack.duo_bubble_text(scene).to_string();
         let view = Self {
             scene,
             native_handle,
@@ -47,7 +48,7 @@ impl DuoOverlayView {
             player: FramePlayer::new(scene.clip_key()),
             click_through,
             scale: scale.clamp(0.75, 1.5),
-            bubble: scene.bubble_text().to_string(),
+            bubble,
             elapsed: 0.0,
             last_tick: Instant::now(),
             finished: false,
@@ -95,6 +96,7 @@ impl DuoOverlayView {
         self.bubble = match self.scene {
             DuoSceneKind::Hug => "贴贴能量 +100%！".to_string(),
             DuoSceneKind::SnackShare => "甜甜草莓双倍治愈~".to_string(),
+            DuoSceneKind::Dance => "♪ 一起踩点摇摆最开心！".to_string(),
         };
         cx.notify();
     }
@@ -128,7 +130,12 @@ impl DuoOverlayView {
         self.elapsed += dt;
 
         if let Some(clip) = self.sprites.duo_clip(self.scene) {
-            self.player.advance(dt, clip.fps, clip.len(), clip.looping);
+            if let Some(durations) = &clip.frame_durations {
+                self.player
+                    .advance_durations(dt, durations, clip.looping);
+            } else {
+                self.player.advance(dt, clip.fps, clip.len(), clip.looping);
+            }
         }
 
         if self.elapsed >= DUO_DURATION_SECS && !self.finished {
@@ -195,7 +202,7 @@ impl Render for DuoOverlayView {
                             .px(px(11.0))
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(rgb(0xFFF5E9))
+                            .bg(rgba(0xFFF5E9F2))
                             .border_1()
                             .border_color(rgb(0xD5AF96))
                             .shadow_sm()

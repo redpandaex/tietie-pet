@@ -2,7 +2,7 @@
 
 use crate::sprites::SpriteCache;
 use crate::state::AppState;
-use gpui::{
+use gpui_kit::{
     App, BoxShadow, Context, Entity, FontWeight, IntoElement, ObjectFit, Rgba, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
 };
@@ -60,7 +60,7 @@ impl Render for IdleKeyboard {
             sweat_progress: self.sweat_progress,
             ..Default::default()
         };
-        render_mini_keyboard(&snap, self.width, self.facing, self.theme, self.focus)
+        render_mini_keyboard(&snap, self.width, self.facing, self.theme, self.focus, None)
     }
 }
 
@@ -73,15 +73,26 @@ impl KeyboardCache {
         facing: KeyboardFacing,
         theme: KeyboardTheme,
         cx: &mut App,
-    ) -> gpui::AnyElement {
+    ) -> gpui_kit::AnyElement {
         let app = cx.global::<AppState>();
         let focus = FocusLight::from_timer(
             app.reminders.pomodoro_remaining_secs,
             app.save.preferences.pomodoro_mins,
             app.reminders.pomodoro_running,
         );
-        if snap.tier != TypingTier::Idle || !snap.key_glow.is_empty() || !snap.ripples.is_empty() {
-            return render_mini_keyboard(snap, width, facing, theme, focus).into_any_element();
+        let music_bands = if focus.is_none() && app.save.preferences.music_groove_enabled {
+            let music = app.music_env.music_snapshot();
+            music.active.then_some(music.bands)
+        } else {
+            None
+        };
+        if snap.tier != TypingTier::Idle
+            || !snap.key_glow.is_empty()
+            || !snap.ripples.is_empty()
+            || music_bands.is_some()
+        {
+            return render_mini_keyboard(snap, width, facing, theme, focus, music_bands)
+                .into_any_element();
         }
         let idle = IdleKeyboard {
             width,
@@ -91,9 +102,13 @@ impl KeyboardCache {
             sweat_progress: snap.sweat_progress,
             focus,
         };
-        if let Some(view) = &self.idle
-            && view.read(cx) == &idle
-        {
+        if let Some(view) = &self.idle {
+            if view.read(cx) != &idle {
+                view.update(cx, |current, cx| {
+                    *current = idle;
+                    cx.notify();
+                });
+            }
             return view.clone().into_any_element();
         }
         let view = cx.new(|_| idle);
@@ -271,7 +286,8 @@ fn render_mini_keyboard(
     facing: KeyboardFacing,
     theme: KeyboardTheme,
     focus: Option<FocusLight>,
-) -> gpui::Div {
+    music_bands: Option<[f32; 8]>,
+) -> gpui_kit::Div {
     let m = keyboard_metrics(width_px);
     let wide = width_px >= 235.0;
     let outer_radius = if wide { 14.0 } else { 10.5 };
@@ -300,7 +316,7 @@ fn render_mini_keyboard(
         TypingTier::Cooldown => (0xA9DBFA, 0.36, 0.30),
     };
 
-    // 专注时用同一根灯条显示剩余时间，暂停时冻结并变成浅棕色。
+    // 专注时显示剩余时间；播放音乐时化作 8 段暖色律动频谱条；其余时候显示连续输入预热灯丝。
     let lamp = if let Some(focus) = focus {
         let rail_w = (m.width * 0.6).round();
         div()
@@ -315,6 +331,35 @@ fn render_mini_keyboard(
                     .rounded_full()
                     .bg(rgb(if focus.running { 0xEC846E } else { 0xAC8D79 })),
             )
+    } else if let Some(bands) = music_bands {
+        let eq_w = (m.width * 0.68).round();
+        let eq_h = (m.status_bar_h + 2.4).max(5.0);
+        let palette: [u32; 8] = [
+            0xFF8AA2, 0xFF9498, 0xFFA28A, 0xFFB07C, 0xF9B972, 0xF5A46C, 0xF79586, 0xFF8AA2,
+        ];
+        div()
+            .w(px(eq_w))
+            .h(px(eq_h))
+            .flex()
+            .items_end()
+            .justify_between()
+            .gap(px(2.0))
+            .children(bands.into_iter().enumerate().map(|(i, level)| {
+                let norm = level.clamp(0.0, 1.0);
+                let h = (eq_h * (0.28 + norm * 0.72)).clamp(1.6, eq_h);
+                let color = lerp_rgb(0xE5D4C6, palette[i], (0.38 + norm * 0.62).clamp(0.0, 1.0));
+                div()
+                    .flex_1()
+                    .h(px(h))
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .when(norm > 0.35, |bar| {
+                        bar.shadow(vec![
+                            BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(palette[i], norm * 0.55).into())
+                                .blur_radius(px(4.5)),
+                        ])
+                    })
+            }))
     } else {
         div()
             .w(px((m.width * led_w_ratio).round()))
@@ -323,7 +368,11 @@ fn render_mini_keyboard(
             .bg(rgb(led_color))
             .when(led_glow_alpha > 0.01, |bar| {
                 bar.shadow(vec![
-                    BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(led_color, led_glow_alpha))
+                    BoxShadow::new(
+                        px(0.0),
+                        px(0.0),
+                        rgb_with_alpha(led_color, led_glow_alpha).into(),
+                    )
                         .blur_radius(px(6.0))
                         .spread_radius(px(0.5)),
                 ])
@@ -383,7 +432,11 @@ fn render_mini_keyboard(
                     .rounded_full()
                     .bg(rgb_with_alpha(base_halo, (fade * 0.92).clamp(0.0, 1.0)))
                     .shadow(vec![
-                        BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(base_halo, fade * 0.65))
+                        BoxShadow::new(
+                            px(0.0),
+                            px(0.0),
+                            rgb_with_alpha(base_halo, fade * 0.65).into(),
+                        )
                             .blur_radius(px(4.0)),
                     ])
                     .into_any_element(),
@@ -401,7 +454,11 @@ fn render_mini_keyboard(
                     .rounded_full()
                     .bg(rgb_with_alpha(0xFFFFFF, (fade * 0.95).clamp(0.0, 1.0)))
                     .shadow(vec![
-                        BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(base_halo, fade * 0.7))
+                        BoxShadow::new(
+                            px(0.0),
+                            px(0.0),
+                            rgb_with_alpha(base_halo, fade * 0.7).into(),
+                        )
                             .blur_radius(px(3.5)),
                     ])
                     .into_any_element(),
@@ -414,15 +471,14 @@ fn render_mini_keyboard(
         .w(px(m.width))
         .pb(px(m.lip_h))
         .rounded(px(outer_radius))
-        .rounded_smoothing(0.6)
         .bg(rgb(CHASSIS_LIP_BG))
         .border_1()
         .border_color(rgb(CHASSIS_LIP_BORDER))
         .shadow(vec![
-            BoxShadow::new(px(0.0), px(5.0), rgba(0x52372824))
+            BoxShadow::new(px(0.0), px(5.0), rgba(0x52372824).into())
                 .blur_radius(px(11.0))
                 .spread_radius(px(0.0)),
-            BoxShadow::new(px(0.0), px(1.5), rgba(0x52372816))
+            BoxShadow::new(px(0.0), px(1.5), rgba(0x52372816).into())
                 .blur_radius(px(3.0))
                 .spread_radius(px(0.0)),
         ])
@@ -434,7 +490,6 @@ fn render_mini_keyboard(
                 .pt(px(m.outer_pad_top))
                 .pb(px(m.outer_pad_bottom))
                 .rounded(px(outer_radius - 1.0))
-                .rounded_smoothing(0.6)
                 .bg(linear_gradient(
                     180.0,
                     linear_color_stop(rgb(CHASSIS_TOP), 0.0),
@@ -453,12 +508,11 @@ fn render_mini_keyboard(
                         .relative()
                         .h(px(m.plate_h))
                         .rounded(px(plate_radius))
-                        .rounded_smoothing(0.5)
                         .bg(rgb(PLATE_BG))
                         .border_1()
                         .border_color(rgb(PLATE_BORDER))
                         .shadow(vec![
-                            BoxShadow::new(px(0.0), px(1.5), rgba(0x5B3F2E1A))
+                            BoxShadow::new(px(0.0), px(1.5), rgba(0x5B3F2E1A).into())
                                 .blur_radius(px(2.5))
                                 .inset(),
                         ])
@@ -565,14 +619,13 @@ fn render_keycap(
         .w(px(w))
         .h(px(key_h))
         .rounded(px(radius))
-        .rounded_smoothing(0.5)
         .bg(rgb(skirt_hex))
         .when(glow_clamped > 0.06, |slot| {
             slot.shadow(vec![
                 BoxShadow::new(
                     px(0.0),
                     px(0.0),
-                    rgb_with_alpha(glow_halo, glow_clamped * 0.58),
+                    rgb_with_alpha(glow_halo, glow_clamped * 0.58).into(),
                 )
                 .blur_radius(px(if key_h >= 14.0 { 7.5 } else { 5.5 } * glow_clamped))
                 .spread_radius(px(0.8 * glow_clamped)),
@@ -586,7 +639,6 @@ fn render_keycap(
                 .top(px(travel))
                 .h(px(face_h))
                 .rounded(px(radius))
-                .rounded_smoothing(0.5)
                 .bg(rgb(face_hex))
                 .border_t_1()
                 .border_color(rgb_with_alpha(
@@ -611,7 +663,7 @@ fn build_keycap_mark(
     ink_hex: u32,
     glow: f32,
     caps_lock_on: bool,
-) -> gpui::AnyElement {
+) -> gpui_kit::AnyElement {
     let bear_facing = facing == KeyboardFacing::Bear;
     let bar_h = if key_h >= 14.0 { 1.8 } else { 1.4 };
     let bar = |width: f32| {
@@ -693,7 +745,11 @@ fn build_keycap_mark(
                         .bg(rgb(led_hex))
                         .when(caps_lock_on, |d| {
                             d.shadow(vec![
-                                BoxShadow::new(px(0.0), px(0.0), rgb_with_alpha(0xFF7B98, 0.85))
+                                BoxShadow::new(
+                                    px(0.0),
+                                    px(0.0),
+                                    rgb_with_alpha(0xFF7B98, 0.85).into(),
+                                )
                                     .blur_radius(px(4.0)),
                             ])
                         }),

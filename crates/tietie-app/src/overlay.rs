@@ -9,14 +9,14 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{
-    Context, MouseButton, MouseDownEvent, ObjectFit, ScrollWheelEvent, Window, div, img,
-    prelude::*, px, rgb, size,
+use gpui_kit::{
+    Context, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, ObjectFit, ScrollEvent,
+    Window, div, img, prelude::*, px, rgb, rgba, size,
 };
 use tietie_assets::FramePlayer;
 use tietie_core::{
-    BearKind, DuoSceneKind, Facing, PerchSurface, PetAction, PetConfig, PetSimulation, SnackKind,
-    TypingTier, WorkArea, ambient_line,
+    AppCategory, BearKind, DuoSceneKind, Facing, PerchSurface, PetAction, PetConfig, PetSimulation,
+    SnackKind, TypingTier, WorkArea, ambient_line_for_pack,
 };
 
 use crate::keyboard_ui::{KeyboardCache, KeyboardTheme, desk_snack, keyboard_metrics};
@@ -24,11 +24,13 @@ use crate::platform::{
     self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint,
     RawKeyboardMonitor,
 };
-use crate::sprites::SpriteCache;
 use crate::play;
+use crate::pocket;
+use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ProximityAction};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
+const CALM_TICK_INTERVAL: Duration = Duration::from_millis(33);
 const PAUSED_TICK_INTERVAL: Duration = Duration::from_millis(160);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
 const DOCK_SNAP_ABOVE_DIP: f32 = 52.0;
@@ -66,6 +68,9 @@ pub struct PetOverlayView {
     paused_for_duo: bool,
     hidden_for_phone: bool,
     typing_solo: bool,
+    woke_from_nap: bool,
+    last_typing_presses: u64,
+    coding_paper_notified: bool,
     docked_host: Option<DockedWindowTarget>,
     solo_dock_offset_x: f32,
     hidden_by_dock_occlusion: bool,
@@ -115,6 +120,9 @@ impl PetOverlayView {
             paused_for_duo: false,
             hidden_for_phone: false,
             typing_solo: false,
+            woke_from_nap: false,
+            last_typing_presses: 0,
+            coding_paper_notified: false,
             docked_host: None,
             solo_dock_offset_x: 0.0,
             hidden_by_dock_occlusion: false,
@@ -135,19 +143,15 @@ impl PetOverlayView {
             },
         };
 
-        // 60Hz 驱动物理模拟、自定义拖拽追踪与帧动画推进；隐藏态自动降频减少后台唤醒
+        // 60Hz 驱动活跃动画与拖拽；待机/睡眠自动降至 30Hz 降唤醒，隐藏态降频至 160ms
         cx.spawn(async move |this, cx| {
             let mut interval = TICK_INTERVAL;
             loop {
                 cx.background_executor().timer(interval).await;
                 let res = this.update(cx, |view, cx| view.tick(cx));
                 match res {
-                    Ok(paused) => {
-                        interval = if paused {
-                            PAUSED_TICK_INTERVAL
-                        } else {
-                            TICK_INTERVAL
-                        };
+                    Ok(next) => {
+                        interval = next;
                     }
                     Err(_) => break,
                 }
@@ -166,10 +170,41 @@ impl PetOverlayView {
         !self.typing_solo && self.sim.action == PetAction::Sleep
     }
 
-    pub fn start_nap(&mut self, cx: &mut Context<Self>) {
+    pub fn is_busy_for_auto_hug(&self) -> bool {
+        !matches!(self.pointer, PointerState::Idle)
+            || matches!(
+                self.sim.action,
+                PetAction::Sleep | PetAction::Eat | PetAction::Drag | PetAction::Fall
+            )
+            || self.hidden_by_dock_occlusion
+            || self.hidden_for_phone
+    }
+
+    pub fn start_manual_nap(&mut self, cx: &mut Context<Self>) {
         if self.can_play() {
-            self.sim.start_nap();
+            self.sim.start_manual_nap();
             cx.notify();
+        }
+    }
+
+    pub fn sync_phone_hidden(&mut self, hidden: bool) {
+        if self.hidden_for_phone == hidden {
+            return;
+        }
+        self.hidden_for_phone = hidden;
+        if let Some(native) = self.native_handle {
+            let visible = !hidden && !self.paused_for_duo && !self.hidden_by_dock_occlusion;
+            platform::set_window_visible(native, visible);
+        }
+    }
+
+    pub fn restore_after_hide(&mut self) {
+        if !self.paused_for_duo
+            && !self.hidden_by_dock_occlusion
+            && !self.hidden_for_phone
+            && let Some(native) = self.native_handle
+        {
+            platform::set_window_visible(native, true);
         }
     }
 
@@ -196,11 +231,18 @@ impl PetOverlayView {
         cx.notify();
     }
 
+    pub fn set_sprites(&mut self, sprites: SpriteCache, cx: &mut Context<Self>) {
+        self.sprites = sprites;
+        self.player = FramePlayer::new(self.sim.action.clip_key());
+        cx.notify();
+    }
+
     pub fn set_paused_for_duo(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.paused_for_duo = paused;
         if paused {
             self.docked_host = None;
             self.hidden_by_dock_occlusion = false;
+            self.hidden_for_phone = false;
             self.sim.undock(false);
             self.pointer = PointerState::Idle;
             self.sim.vx = 0.0;
@@ -535,6 +577,7 @@ impl PetOverlayView {
         self.paused_for_duo = false;
         self.docked_host = None;
         self.hidden_by_dock_occlusion = false;
+        self.hidden_for_phone = false;
         self.sim.undock(false);
         self.pointer = PointerState::Idle;
         self.last_tick = Instant::now();
@@ -581,6 +624,7 @@ impl PetOverlayView {
         self.paused_for_duo = false;
         self.docked_host = None;
         self.hidden_by_dock_occlusion = false;
+        self.hidden_for_phone = false;
         self.sim.undock(false);
         self.pointer = PointerState::Idle;
         self.sim.set_work_area(work_area);
@@ -608,7 +652,8 @@ impl PetOverlayView {
         if !self.typing_solo && self.sim.start_eating() {
             self.player = FramePlayer::new(PetAction::Eat.clip_key());
         }
-        self.sim.show_bubble(snack.reaction_line(self.kind), 2.8);
+        self.sim
+            .show_bubble(self.sprites.pack.snack_reaction_line(snack, self.kind), 2.8);
         cx.notify();
     }
 
@@ -622,7 +667,17 @@ impl PetOverlayView {
             self.sim.show_bubble(line, 2.0);
         } else {
             self.sim.on_pat();
+            if self.sim.action != PetAction::Angry {
+                self.ambient_seed = self.ambient_seed.wrapping_add(1);
+                let line = self.sprites.pack.pat_line(self.kind, self.ambient_seed);
+                self.sim.show_bubble(line, 2.2);
+            }
         }
+        cx.notify();
+    }
+
+    pub fn show_custom_bubble(&mut self, text: impl Into<String>, secs: f32, cx: &mut Context<Self>) {
+        self.sim.show_bubble(text.into(), secs);
         cx.notify();
     }
 
@@ -639,10 +694,11 @@ impl PetOverlayView {
     }
 
     pub fn on_duo_proximity_greet(&mut self, cx: &mut Context<Self>) {
-        let line = match self.kind {
-            BearKind::Yier => "布布贴贴~",
-            BearKind::Bubu => "贴贴抱抱~",
+        let partner = match self.kind {
+            BearKind::Yier => self.sprites.pack.slot_name(BearKind::Bubu),
+            BearKind::Bubu => self.sprites.pack.slot_name(BearKind::Yier),
         };
+        let line = format!("{partner}贴贴~");
         if self.typing_solo {
             self.sim.show_bubble(line, 2.2);
         } else {
@@ -660,7 +716,7 @@ impl PetOverlayView {
         if self.click_through || self.paused_for_duo {
             return;
         }
-        cx.global_mut::<AppState>().play.breaks.wake_up();
+        self.woke_from_nap = cx.global_mut::<AppState>().play.breaks.wake_up();
         if let Some(cursor) = platform::cursor_pos_physical() {
             if let Some(handle) = self.native_handle {
                 let (area, scale) = platform::work_area_for_window(handle);
@@ -675,7 +731,16 @@ impl PetOverlayView {
             };
         } else {
             if self.typing_solo {
-                self.sim.show_bubble("敲字加油~", 2.0);
+                let line = if self.woke_from_nap {
+                    match self.kind {
+                        BearKind::Yier => "唔……醒啦，继续敲字~",
+                        BearKind::Bubu => "醒啦，爪爪放回键盘上。",
+                    }
+                } else {
+                    "敲字加油~"
+                };
+                self.woke_from_nap = false;
+                self.sim.show_bubble(line, 2.0);
             } else {
                 self.sim.on_pat();
             }
@@ -696,9 +761,9 @@ impl PetOverlayView {
         cx.defer(state::open_quick_menu_at_cursor);
     }
 
-    fn on_scroll_wheel(
+    fn on_scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -713,28 +778,28 @@ impl PetOverlayView {
         cx.defer(move |cx| state::step_pet_scale(step, cx));
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.paused_for_duo || (self.kind == BearKind::Yier && cx.global::<AppState>().play.hiding()) {
+    fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
+        if self.paused_for_duo
+            || (self.kind == BearKind::Yier && cx.global::<AppState>().play.hiding())
+        {
             self.last_tick = Instant::now();
-            return true;
+            return PAUSED_TICK_INTERVAL;
         }
 
         play::check_return(cx);
         let share_phone = self.kind == BearKind::Bubu && cx.global::<AppState>().play.sharing_phone();
-        if self.hidden_for_phone != share_phone {
-            self.hidden_for_phone = share_phone;
-            if let Some(native) = self.native_handle {
-                platform::set_window_visible(native, !share_phone);
-            }
-        }
+        self.sync_phone_hidden(share_phone);
         if share_phone {
             self.last_tick = Instant::now();
-            return true;
+            return PAUSED_TICK_INTERVAL;
         }
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
         self.elapsed += dt;
+        if self.elapsed > 3600.0 {
+            self.elapsed %= std::f32::consts::TAU * 100.0;
+        }
 
         // 定期刷新显示器工作区（未挂载时应对任务栏自动隐藏/分辨率变更/多屏拖拽）
         self.work_area_sync_counter = self.work_area_sync_counter.wrapping_add(1);
@@ -760,21 +825,39 @@ impl PetOverlayView {
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
+                    let woke = std::mem::take(&mut self.woke_from_nap);
                     if self.typing_solo {
-                        let line = match self.kind {
-                            BearKind::Yier => "打字能量 +1~",
-                            BearKind::Bubu => "继续保持节奏！",
+                        let line = if woke {
+                            match self.kind {
+                                BearKind::Yier => "唔……醒啦，继续敲字~",
+                                BearKind::Bubu => "醒啦，爪爪放回键盘上。",
+                            }
+                        } else {
+                            match self.kind {
+                                BearKind::Yier => "打字能量 +1~",
+                                BearKind::Bubu => "继续保持节奏！",
+                            }
                         };
                         self.sim.show_bubble(line, 2.0);
-                    } else {
+                    } else if !cx.global::<AppState>().play.hiding() {
                         self.sim.on_pat();
+                        if self.sim.action != PetAction::Angry {
+                            self.ambient_seed = self.ambient_seed.wrapping_add(1);
+                            let line = self.sprites.pack.pat_line(self.kind, self.ambient_seed);
+                            self.sim.show_bubble(line, 2.2);
+                        }
                     }
                     pat_triggered = true;
                 } else if let Some(cur) = platform::cursor_pos_physical() {
                     let dx = (cur.x - start_cursor.x) as f32 / start_scale;
                     let dy = (cur.y - start_cursor.y) as f32 / start_scale;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_LOGICAL {
+                        self.woke_from_nap = false;
                         self.clear_dock(false);
+                        // 共享看手机时若用户直接拖起一二，立即结束共享态并恢复布布窗口。
+                        if cx.global::<AppState>().play.sharing_phone() {
+                            cx.defer(play::dismiss_breaks);
+                        }
                         self.scale_factor = start_scale;
                         self.pointer = PointerState::Dragging {
                             start_cursor,
@@ -850,10 +933,10 @@ impl PetOverlayView {
         }
 
         if self.hidden_by_dock_occlusion {
-            return true;
+            return PAUSED_TICK_INTERVAL;
         }
 
-        // 单熊键盘模式：跳过常规漫步/重力/合体逻辑，仅推进气泡倒计时与拖拽坐标更新
+        // 单熊键盘模式：跳过常规漫步/重力/合体逻辑，推进气泡倒计时、打字自动唤醒与拖拽坐标
         if self.typing_solo {
             if moved_by_drag && let Some(handle) = self.native_handle {
                 platform::move_window_logical(
@@ -864,48 +947,99 @@ impl PetOverlayView {
                     false,
                 );
             }
-            // 仅消耗气泡倒计时，不走常规漫步/下落
-            if self.sim.bubble.is_some() {
-                let saved_x = self.sim.x;
-                let saved_y = self.sim.y;
-                let was_patrol = self.sim.patrol_enabled;
-                self.sim.patrol_enabled = false;
-                self.sim.action = PetAction::Idle;
-                let _ = self.sim.step(dt);
-                self.sim.patrol_enabled = was_patrol;
-                self.sim.x = saved_x;
-                self.sim.y = saved_y;
+            self.sim.tick_bubble(dt);
+            let facing = cx.global::<AppState>().save.preferences.keyboard_facing;
+            let snap = self.raw_keyboard.snapshot(facing);
+            let typed_now = snap.total_presses != self.last_typing_presses;
+            self.last_typing_presses = snap.total_presses;
+            if typed_now && cx.global::<AppState>().play.breaks.is_napping(now) {
+                cx.global_mut::<AppState>().play.breaks.wake_up();
             }
+            if snap.paper_elapsed.is_some() {
+                if !self.coding_paper_notified {
+                    self.coding_paper_notified = true;
+                    let is_coding = {
+                        let app = cx.global::<AppState>();
+                        app.save.preferences.env_awareness_enabled
+                            && !app.save.preferences.muted
+                            && app.music_env.env_snapshot().foreground_category
+                                == AppCategory::Coding
+                    };
+                    if is_coding {
+                        let line = match self.kind {
+                            BearKind::Yier => "写不动先喝口防脱发奶茶~",
+                            BearKind::Bubu => "先 git commit 一下吧！",
+                        };
+                        self.sim.show_bubble(line, 3.2);
+                    }
+                }
+            } else {
+                self.coding_paper_notified = false;
+            }
+            let (music_active, shred_active) = {
+                let app = cx.global::<AppState>();
+                (
+                    app.save.preferences.music_groove_enabled && app.music_env.music_snapshot().active,
+                    app.pocket.shred_paper_elapsed(self.kind).is_some(),
+                )
+            };
+            let active = !matches!(self.pointer, PointerState::Idle)
+                || snap.tier != TypingTier::Idle
+                || !snap.key_glow.is_empty()
+                || !snap.ripples.is_empty()
+                || snap.paper_elapsed.is_some()
+                || music_active
+                || shred_active
+                || cx.global::<AppState>().play.breaks.scene(now).is_some()
+                || cx.global::<AppState>().desk_snack.is_some();
             cx.notify();
-            return false;
+            return if active {
+                TICK_INTERVAL
+            } else {
+                CALM_TICK_INTERVAL
+            };
         }
 
-        let games = &cx.global::<AppState>().play;
-        if (games.hiding() || games.breaks.scene(now).is_some())
-            && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall)
-        {
+        let in_play_scene = {
+            let app = cx.global::<AppState>();
+            app.play.hiding()
+                || app.play.breaks.scene(now).is_some()
+                || app.pocket.shred_paper_elapsed(self.kind).is_some()
+        };
+        if in_play_scene && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+            self.sim.tick_bubble(dt);
             cx.notify();
-            return false;
+            return TICK_INTERVAL;
         }
         let outcome = self.sim.step(dt);
 
-        // 待机时按主导性格偶尔冒出暖心本地气泡
+        // 待机时按主导性格偶尔冒出暖心本地气泡（会议/录屏模式下自动静默防社死）
         if self.sim.action == PetAction::Idle && self.sim.bubble.is_none() {
             self.ambient_elapsed += dt;
             if self.ambient_elapsed >= self.next_ambient_at {
                 self.ambient_elapsed = 0.0;
                 self.ambient_seed = self.ambient_seed.wrapping_add(1);
                 self.next_ambient_at = 36.0 + ((self.ambient_seed * 7) % 21) as f32;
-                let (muted, personality, mood) = {
+                let (muted, in_meeting, personality, mood) = {
                     let app = cx.global::<AppState>();
+                    let meeting = app.save.preferences.env_awareness_enabled
+                        && app.music_env.env_snapshot().foreground_category
+                            == AppCategory::MeetingOrRecording;
                     (
                         app.save.preferences.muted,
+                        meeting,
                         app.save.growth.personality.dominant(),
                         app.save.growth.stats.mood,
                     )
                 };
-                if !muted {
-                    let line = ambient_line(self.kind, personality, mood, self.ambient_seed);
+                if !muted && !in_meeting {
+                    let line = ambient_line_for_pack(
+                        self.sprites.pack,
+                        self.kind,
+                        personality,
+                        mood,
+                        self.ambient_seed,
+                    );
                     self.sim.show_bubble(line, 3.4);
                 }
             }
@@ -928,7 +1062,7 @@ impl PetOverlayView {
             let floor_dist = (self.sim.floor_y() - self.sim.y).abs();
             let can_greet = !moved_by_drag
                 && self.docked_host.is_none()
-                && !matches!(self.sim.action, PetAction::Drag | PetAction::Fall);
+                && !self.is_busy_for_auto_hug();
             match state::report_overlay_position(
                 self.kind,
                 self.sim.center_x(),
@@ -942,19 +1076,65 @@ impl PetOverlayView {
                 }
                 ProximityAction::MergeHug(mid_x) => {
                     cx.defer(move |cx| {
-                        state::start_duo_scene(DuoSceneKind::Hug, Some(mid_x), true, cx);
+                        let scene = {
+                            let app = cx.global::<AppState>();
+                            let in_meeting = app.save.preferences.env_awareness_enabled
+                                && app.music_env.env_snapshot().foreground_category
+                                    == AppCategory::MeetingOrRecording;
+                            if !in_meeting
+                                && app.save.preferences.music_groove_enabled
+                                && app.music_env.music_snapshot().active
+                                && app.sprites.duo_clip(DuoSceneKind::Dance).is_some()
+                            {
+                                DuoSceneKind::Dance
+                            } else {
+                                DuoSceneKind::Hug
+                            }
+                        };
+                        state::start_duo_scene(scene, Some(mid_x), true, cx);
                     });
                 }
             }
         }
 
+        let (music_active, overheating, holding_burst) = {
+            let app = cx.global::<AppState>();
+            let env = app.music_env.env_snapshot();
+            let in_meeting = app.save.preferences.env_awareness_enabled
+                && env.foreground_category == AppCategory::MeetingOrRecording;
+            (
+                app.save.preferences.music_groove_enabled
+                    && !in_meeting
+                    && app.music_env.music_snapshot().active,
+                app.save.preferences.env_awareness_enabled && env.overheating,
+                app.pocket.is_holding_burst(self.kind),
+            )
+        };
+
         let clip_key = self.sim.action.clip_key();
         let _clip_switched = self.player.set_clip(clip_key);
         let clip = self.sprites.clip(self.kind, clip_key);
-        let _frame_advanced = self.player.advance(dt, clip.fps, clip.len(), clip.looping);
+        let _frame_advanced = if let Some(durations) = &clip.frame_durations {
+            self.player.advance_durations(dt, durations, clip.looping)
+        } else {
+            self.player.advance(dt, clip.fps, clip.len(), clip.looping)
+        };
 
         cx.notify();
-        false
+        let calm = matches!(self.pointer, PointerState::Idle)
+            && matches!(self.sim.action, PetAction::Idle | PetAction::Sleep)
+            && !outcome.window_moved
+            && !music_active
+            && !overheating
+            && !holding_burst
+            && (self.sim.scale_x - 1.0).abs() < 0.005
+            && (self.sim.scale_y - 1.0).abs() < 0.005
+            && self.sim.action_elapsed() > 0.5;
+        if calm {
+            CALM_TICK_INTERVAL
+        } else {
+            TICK_INTERVAL
+        }
     }
 
     fn render_solo_typing(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -978,16 +1158,34 @@ impl PetOverlayView {
         let press_down = snap.solo_pulse * 1.9 * self.pet_scale;
         let desk_recoil = snap.desk_recoil * 1.1 * self.pet_scale;
         let lean_px = snap.solo_lean_x * 2.8 * self.pet_scale;
+        let app = cx.global::<AppState>();
+        let music = if app.save.preferences.music_groove_enabled {
+            app.music_env.music_snapshot()
+        } else {
+            Default::default()
+        };
+        let env = app.music_env.env_snapshot();
+        let in_meeting = app.save.preferences.env_awareness_enabled
+            && env.foreground_category == AppCategory::MeetingOrRecording;
+        let pocket_count = app.pocket.len();
+        let shred_elapsed = app.pocket.shred_paper_elapsed(self.kind);
+
+        let music_bob = if music.active && !in_meeting && snap.tier == TypingTier::Idle {
+            music.beat_pulse * 3.8 * self.pet_scale
+        } else {
+            0.0
+        };
         let breath = match snap.tier {
-            TypingTier::Idle => (self.elapsed * 2.3).sin() * 1.0 * self.pet_scale,
+            TypingTier::Idle => (self.elapsed * 2.3).sin() * 1.0 * self.pet_scale + music_bob,
             TypingTier::Sweat => (self.elapsed * 3.1).sin() * 0.55 * self.pet_scale,
             _ => 0.0,
         };
         let kb_bottom = (shadow_pad_b - desk_recoil).max(2.0);
-        let games = &cx.global::<AppState>().play;
-        let (costume, tuck) = play::typing_pose(
-            games.costume((self.sim.x + win_w * 0.5) * self.scale_factor, snap.paper_elapsed),
-        );
+        let games = &app.play;
+        let (costume, tuck) = play::typing_pose(games.costume(
+            (self.sim.x + win_w * 0.5) * self.scale_factor,
+            shred_elapsed.or(snap.paper_elapsed),
+        ));
         let sprite_bottom = (kb_bottom + kb_m.total_height
             - (4.0 + 4.0 * tuck) * self.pet_scale
             - torso_from_bottom
@@ -999,7 +1197,13 @@ impl PetOverlayView {
             BearKind::Yier => KeyboardTheme::Yier,
             BearKind::Bubu => KeyboardTheme::Bubu,
         };
-        let opacity = if self.click_through { 0.74 } else { 1.0 };
+        let opacity = if self.click_through {
+            0.74
+        } else if in_meeting {
+            0.84
+        } else {
+            1.0
+        };
 
         let message = games.hint().map(str::to_owned).or_else(|| self.sim.bubble.clone());
         let bear = if let Some(pose) = costume {
@@ -1019,14 +1223,26 @@ impl PetOverlayView {
             BearKind::Bubu => "pet-overlay-bubu",
         };
 
+        let kind = self.kind;
         div()
             .id(overlay_id)
             .size_full()
             .relative()
             .cursor_grab()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .rounded(px(18.0))
+                    .bg(rgba(0xFFF5E944))
+                    .border_2()
+                    .border_color(rgba(0xE07A5FCC))
+            })
+            .on_drop::<ExternalPaths>(move |paths: &ExternalPaths, _, cx| {
+                let dropped = paths.paths().to_vec();
+                cx.defer(move |cx| pocket::handle_dropped_paths(kind, &dropped, cx));
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(
                 div()
                     .absolute()
@@ -1054,6 +1270,9 @@ impl PetOverlayView {
                     .justify_center()
                     .child(bear),
             )
+            .when(pocket_count > 0 && !self.click_through, |root| {
+                root.child(pocket_badge(self.kind, pocket_count))
+            })
             .when_some(message, |root, text| {
                 root.child(
                     div()
@@ -1069,7 +1288,7 @@ impl PetOverlayView {
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded_full()
-                                .bg(rgb(0xFFFBF6))
+                                .bg(rgba(0xFFFBF6F2))
                                 .border_1()
                                 .border_color(rgb(0xE8D4C4))
                                 .shadow_sm()
@@ -1090,25 +1309,108 @@ impl Render for PetOverlayView {
             return self.render_solo_typing(cx).into_any_element();
         }
 
-        let clip_key = self.sim.action.clip_key();
-        let clip = self.sprites.clip(self.kind, clip_key);
-        let frame_image = clip.frame(self.player.frame_index(), self.sim.facing);
+        let app = cx.global::<AppState>();
+        let prefs = &app.save.preferences;
+        let music = if prefs.music_groove_enabled {
+            app.music_env.music_snapshot()
+        } else {
+            Default::default()
+        };
+        let env = app.music_env.env_snapshot();
+        let in_meeting = prefs.env_awareness_enabled
+            && env.foreground_category == AppCategory::MeetingOrRecording;
+        let pocket_count = app.pocket.len();
+        let hold_burst = app.pocket.is_holding_burst(self.kind);
+        let shred_elapsed = app.pocket.shred_paper_elapsed(self.kind);
+        let overheating = prefs.env_awareness_enabled && env.overheating;
+
+        let games = &app.play;
+        let costume = if matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
+            None
+        } else {
+            games.costume(self.sim.center_x() * self.scale_factor, shred_elapsed)
+        };
+
+        let calm_body = matches!(self.sim.action, PetAction::Idle | PetAction::Walk);
+        let grooving = costume.is_none()
+            && !self.is_sleeping()
+            && !in_meeting
+            && !hold_burst
+            && calm_body
+            && music.active;
+        let showing_hot = costume.is_none()
+            && !self.is_sleeping()
+            && !hold_burst
+            && !grooving
+            && calm_body
+            && overheating;
+
+        let frame_image = if hold_burst
+            && let Some(hold_clip) = self.sprites.try_clip(self.kind, "hold")
+        {
+            hold_clip.frame_at_time(self.elapsed, self.sim.facing)
+        } else if grooving {
+            if let Some(dance_clip) = self.sprites.try_clip(self.kind, "dance") {
+                let speed_mul = (music.bpm / 96.0).clamp(0.75, 1.5);
+                dance_clip.frame_at_time(self.elapsed * speed_mul, self.sim.facing)
+            } else {
+                let fallback_key = if music.is_upbeat() { "happy" } else { "idle" };
+                let clip = self.sprites.clip(self.kind, fallback_key);
+                clip.frame_at_time(self.elapsed, self.sim.facing)
+            }
+        } else if showing_hot {
+            if let Some(hot_clip) = self.sprites.try_clip(self.kind, "hot") {
+                hot_clip.frame_at_time(self.elapsed, self.sim.facing)
+            } else {
+                let clip = self.sprites.clip(self.kind, "type_sweat");
+                clip.frame((self.elapsed * 5.0) as usize, Facing::Right)
+            }
+        } else {
+            let clip_key = self.sim.action.clip_key();
+            let clip = self.sprites.clip(self.kind, clip_key);
+            clip.frame(self.player.frame_index(), self.sim.facing)
+        };
 
         let win_size = self.sim.config.window_size;
         let base_sprite = win_size * 0.822;
         let min_sprite = base_sprite * 0.76;
         let max_sprite = base_sprite * 1.20;
-        let sprite_w = (base_sprite * self.sim.render_scale_x).clamp(min_sprite, max_sprite);
-        let sprite_h = (base_sprite * self.sim.render_scale_y).clamp(min_sprite, max_sprite);
-        let sway_margin = self.sim.drag_sway_x;
-        let bottom_lift = 2.0 + self.sim.bob_y;
-
-        let sprite_opacity = if self.click_through { 0.72 } else { 1.0 };
-        let games = &cx.global::<AppState>().play;
-        let costume = if matches!(self.sim.action, PetAction::Drag | PetAction::Fall) {
-            None
+        let beat_sx = if grooving {
+            1.0 + music.beat_pulse * 0.055
         } else {
-            games.costume(self.sim.center_x() * self.scale_factor, None)
+            1.0
+        };
+        let beat_sy = if grooving {
+            1.0 - music.beat_pulse * 0.042
+        } else {
+            1.0
+        };
+        let beat_sway = if grooving {
+            let phase = self.elapsed * (music.bpm / 60.0) * std::f32::consts::PI;
+            let amp = if music.is_upbeat() { 5.2 } else { 3.2 };
+            phase.sin() * amp * self.pet_scale
+        } else {
+            0.0
+        };
+        let beat_hop = if grooving {
+            music.beat_pulse * if music.is_upbeat() { 8.5 } else { 4.8 } * self.pet_scale
+        } else {
+            0.0
+        };
+
+        let sprite_w =
+            (base_sprite * self.sim.render_scale_x * beat_sx).clamp(min_sprite, max_sprite);
+        let sprite_h =
+            (base_sprite * self.sim.render_scale_y * beat_sy).clamp(min_sprite, max_sprite);
+        let sway_margin = self.sim.drag_sway_x + beat_sway;
+        let bottom_lift = 2.0 + self.sim.bob_y + beat_hop;
+
+        let sprite_opacity = if self.click_through {
+            0.72
+        } else if in_meeting {
+            0.84
+        } else {
+            1.0
         };
         let bear = if let Some(pose) = costume {
             let together = games.sharing_phone();
@@ -1125,10 +1427,9 @@ impl Render for PetOverlayView {
                 .child(img(frame_image).size_full().object_fit(ObjectFit::Contain))
         };
 
-        let (paper_bg, paper_border, tail_left) = match self.kind {
-            BearKind::Yier => (0xFFF5E9, 0xD5AF96, true),
-            BearKind::Bubu => (0xF4E6D6, 0xCBAE93, false),
-        };
+        let (paper_bg, paper_bg_frost, paper_border, note_color) =
+            self.sprites.pack.bubble_palette(self.kind);
+        let tail_left = self.kind == BearKind::Yier;
 
         let bubble_max_w = (win_size - 16.0).max(128.0);
         let message = if games.hiding() {
@@ -1142,7 +1443,7 @@ impl Render for PetOverlayView {
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(12.0))
-                .bg(rgb(paper_bg))
+                .bg(rgba(paper_bg_frost))
                 .border_1()
                 .border_color(rgb(paper_border))
                 .font_family("Microsoft YaHei UI")
@@ -1225,6 +1526,7 @@ impl Render for PetOverlayView {
             BearKind::Bubu => "pet-overlay-bubu",
         };
 
+        let kind = self.kind;
         div()
             .id(overlay_id)
             .size_full()
@@ -1234,10 +1536,38 @@ impl Render for PetOverlayView {
             .items_center()
             .justify_end()
             .cursor_grab()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .rounded(px(22.0))
+                    .bg(rgba(0xFFF5E944))
+                    .border_2()
+                    .border_color(rgba(0xE07A5FCC))
+            })
+            .on_drop::<ExternalPaths>(move |paths: &ExternalPaths, _, cx| {
+                let dropped = paths.paths().to_vec();
+                cx.defer(move |cx| pocket::handle_dropped_paths(kind, &dropped, cx));
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(bear)
+            .when(grooving && message.is_none(), |root| {
+                let note_lift = (self.elapsed * 3.8).sin().abs() * 6.0 * self.pet_scale;
+                root.child(
+                    div()
+                        .absolute()
+                        .right(px(16.0 * self.pet_scale))
+                        .top(px(24.0 * self.pet_scale - note_lift))
+                        .font_family("Segoe UI Symbol")
+                        .text_size(px((15.0 + music.beat_pulse * 4.0) * self.pet_scale))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(note_color))
+                        .child("♪"),
+                )
+            })
+            .when(pocket_count > 0 && !self.click_through, |root| {
+                root.child(pocket_badge(self.kind, pocket_count))
+            })
             .when_some(bubble_el, |root, bubble| {
                 root.child(
                     div()
@@ -1252,4 +1582,34 @@ impl Render for PetOverlayView {
             })
             .into_any_element()
     }
+}
+
+fn pocket_badge(kind: BearKind, count: usize) -> impl IntoElement {
+    let badge_id = match kind {
+        BearKind::Yier => "pocket-badge-yier",
+        BearKind::Bubu => "pocket-badge-bubu",
+    };
+    div()
+        .id(badge_id)
+        .absolute()
+        .right(px(8.0))
+        .bottom(px(12.0))
+        .px(px(6.5))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(rgba(0xFFF5E9EC))
+        .border_1()
+        .border_color(rgb(0xC88A74))
+        .shadow_sm()
+        .cursor_pointer()
+        .font_family("Microsoft YaHei UI")
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0x9B4937))
+        .hover(|s| s.bg(rgb(0xF6DDD0)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+            cx.defer(pocket::toggle_pocket_window);
+        })
+        .child(format!("兜 {count}"))
 }

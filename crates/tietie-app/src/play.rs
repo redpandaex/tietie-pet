@@ -3,13 +3,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "windows")]
-use gpui::WindowsWindowBackground;
-use gpui::{
+use gpui_kit::{
     App, Bounds, Context, MouseButton, MouseDownEvent, ObjectFit, RenderImage, Window,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, img, point, prelude::*, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, img,
+    point, prelude::*, px, size,
 };
-use tietie_core::{BearKind, BreakClock, BreakPose, BreakScene, DisplayMode, TypingMode};
+use tietie_core::{
+    AppCategory, BearKind, BreakClock, BreakPose, BreakScene, DisplayMode, TypingMode,
+};
 
 use crate::platform::{self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle};
 use crate::sprites::SpriteCache;
@@ -25,6 +26,9 @@ pub struct PlayState {
     pub breaks: BreakClock,
     pair_on_desktop: bool,
     round: Option<Round>,
+    opening_hide: bool,
+    hide_seq: u64,
+    last_hide_host: Option<NativeWindowHandle>,
     next_hide: Instant,
 }
 
@@ -76,6 +80,9 @@ impl PlayState {
             breaks: BreakClock::new(now),
             pair_on_desktop: false,
             round: None,
+            opening_hide: false,
+            hide_seq: 0,
+            last_hide_host: None,
             next_hide: now + Duration::from_secs(6 * 60),
         }
     }
@@ -121,13 +128,40 @@ impl PlayState {
     }
 }
 
-/// 只有手机在屏幕上时才逐帧检查是否恢复操作。
+/// 只有手机在屏幕上时才逐帧检查是否恢复操作，并在收起结束瞬间立即恢复布布窗口显隐。
 pub fn check_return(cx: &mut App) {
+    let was_sharing = cx.global::<AppState>().play.sharing_phone();
     if cx.global::<AppState>().play.breaks.watching_phone() {
         cx.global_mut::<AppState>()
             .play
             .breaks
             .check_return(Instant::now(), platform::idle_duration());
+    }
+    if was_sharing && !cx.global::<AppState>().play.sharing_phone() {
+        cx.global_mut::<AppState>().play.pair_on_desktop = false;
+        sync_bubu_phone_visibility(false, cx);
+    }
+}
+
+/// 立即结束当前摸鱼/打哈欠小剧场，并同步恢复可能被共享看手机隐藏的布布窗口。
+pub fn dismiss_breaks(cx: &mut App) {
+    let app = cx.global_mut::<AppState>();
+    app.play.breaks.dismiss();
+    let was_pair = app.play.pair_on_desktop;
+    app.play.pair_on_desktop = false;
+    if was_pair {
+        sync_bubu_phone_visibility(false, cx);
+    }
+}
+
+fn sync_bubu_phone_visibility(hidden: bool, cx: &mut App) {
+    let bubu = cx
+        .global::<AppState>()
+        .overlays
+        .get(&BearKind::Bubu)
+        .map(|s| s.window);
+    if let Some(window) = bubu {
+        let _ = window.update(cx, |view, _, _| view.sync_phone_hidden(hidden));
     }
 }
 
@@ -135,16 +169,20 @@ pub fn tick_second(cx: &mut App) {
     let now = Instant::now();
     let app = cx.global::<AppState>();
     let prefs = &app.save.preferences;
+    let in_meeting = prefs.env_awareness_enabled
+        && app.music_env.env_snapshot().foreground_category == AppCategory::MeetingOrRecording;
     if app.play.hiding()
         || app.duo_overlay.is_some()
         || app.reminders.pomodoro_running
         || prefs.muted
+        || in_meeting
         || app.quick_menu.is_some()
     {
         return;
     }
     let idle = platform::idle_duration();
-    let can_hide = prefs.display_mode == DisplayMode::Dual
+    let can_hide = !prefs.active_pack.is_solo()
+        && prefs.display_mode == DisplayMode::Dual
         && prefs.typing_mode == TypingMode::Off
         && !prefs.click_through
         && prefs.patrol_enabled
@@ -174,7 +212,8 @@ pub fn tick_second(cx: &mut App) {
 
 fn arrange_phone(cx: &mut App) {
     let app = cx.global::<AppState>();
-    let pair = app.save.preferences.typing_mode == TypingMode::Off
+    let pair = app.sprites.has_custom_phone_art()
+        && app.save.preferences.typing_mode == TypingMode::Off
         && app.overlays.len() == 2
         && app.overlays.values().all(|s| {
             s.window
@@ -182,6 +221,7 @@ fn arrange_phone(cx: &mut App) {
                 .unwrap_or(false)
         });
     cx.global_mut::<AppState>().play.pair_on_desktop = pair;
+    sync_bubu_phone_visibility(pair, cx);
 }
 
 pub fn start_phone(cx: &mut App) {
@@ -196,31 +236,60 @@ pub fn start_phone(cx: &mut App) {
     arrange_phone(cx);
 }
 
+/// 锁屏解锁瞬间触发“偷看手机被抓包”小彩蛋。
+pub fn trigger_unlock_caught(cx: &mut App) {
+    let eligible = {
+        let app = cx.global::<AppState>();
+        let prefs = &app.save.preferences;
+        let in_meeting = prefs.env_awareness_enabled
+            && app.music_env.env_snapshot().foreground_category == AppCategory::MeetingOrRecording;
+        prefs.env_awareness_enabled
+            && !prefs.muted
+            && !in_meeting
+            && !app.reminders.pomodoro_running
+            && !app.play.hiding()
+            && app.duo_overlay.is_none()
+            && !app.play.breaks.watching_phone()
+    };
+    if !eligible {
+        return;
+    }
+    cx.global_mut::<AppState>()
+        .play
+        .breaks
+        .start_caught(Instant::now());
+    arrange_phone(cx);
+}
+
 pub fn start_nap(cx: &mut App) {
     cancel_hide(cx);
     if cx.global::<AppState>().duo_overlay.is_some() {
         state::finish_duo_scene(cx);
     }
-    let app = cx.global_mut::<AppState>();
-    if app.save.preferences.typing_mode.is_active() {
-        app.play.breaks.start_nap(Instant::now());
+    if cx.global::<AppState>().save.preferences.typing_mode.is_active() {
+        cx.global_mut::<AppState>().play.breaks.start_nap(Instant::now());
         return;
     }
-    app.play.breaks.dismiss();
-    let windows: Vec<_> = app.overlays.values().map(|slot| slot.window).collect();
+    dismiss_breaks(cx);
+    let windows: Vec<_> = cx
+        .global::<AppState>()
+        .overlays
+        .values()
+        .map(|slot| slot.window)
+        .collect();
     for window in windows {
-        let _ = window.update(cx, |view, _, cx| view.start_nap(cx));
+        let _ = window.update(cx, |view, _, cx| view.start_manual_nap(cx));
     }
 }
 
-/// 按图集原始比例排列床头、睡眠原画和前景被子。床脚对齐支撑面。
-pub fn sleeping(sprites: &SpriteCache, kind: BearKind, height: f32, elapsed: f32) -> gpui::Div {
+/// 按图集原始比例排列床头、睡眠原画、静态木床脚和前景被子。木床脚稳贴支撑面不随呼吸形变。
+pub fn sleeping(sprites: &SpriteCache, kind: BearKind, height: f32, elapsed: f32) -> gpui_kit::Div {
     let (bed, phase) = match kind {
         BearKind::Yier => (&sprites.play.strawberry_bed, 0.0),
         BearKind::Bubu => (&sprites.play.moon_bed, 1.1),
     };
     let breath = (elapsed * 1.55 + phase).sin();
-    // 刚躺下时头轻轻落到枕头上，被子从胸口拉到下巴。
+    // 刚躺下时头轻轻落到枕头上，被子从胸口拉到下巴，床底木框与床脚保持纹丝不动。
     let settling = (1.0 - elapsed / 0.42).clamp(0.0, 1.0).powi(2);
     let unit = height / 294.0;
     let sleeper = sprites.clip(kind, "sleep").frame(0, Facing::Right);
@@ -245,24 +314,60 @@ pub fn sleeping(sprites: &SpriteCache, kind: BearKind, height: f32, elapsed: f32
                 .object_fit(ObjectFit::Contain),
         )
         .child(
-            img(bed.blanket.clone())
+            img(bed.base.clone())
                 .absolute()
                 .left_0()
                 .bottom_0()
                 .w_full()
-                .h(px((162.0 + 3.0 * breath - 30.0 * settling) * unit))
+                .h(px(39.0 * unit))
+                .object_fit(ObjectFit::Fill),
+        )
+        .child(
+            img(bed.blanket.clone())
+                .absolute()
+                .left_0()
+                .bottom(px(36.0 * unit))
+                .w_full()
+                .h(px((126.0 + 3.0 * breath - 26.0 * settling) * unit))
                 .object_fit(ObjectFit::Fill),
         )
 }
 
 /// 看屏幕时轻轻探身，笑时短促地颠两下，收手机时先下沉再弹起。
+/// 非默认角色包没有专属烘焙手机插画时，使用当前角色自身的开心/受惊帧替代，绝不串戏成一二布布。
 fn phone_figure(
     sprites: &SpriteCache,
     kind: BearKind,
     scene: BreakScene,
     height: f32,
     shared: bool,
-) -> gpui::Div {
+) -> gpui_kit::Div {
+    if !sprites.has_custom_phone_art() {
+        let clip_key = if scene.pose == BreakPose::Caught {
+            "drag"
+        } else {
+            "happy"
+        };
+        let clip = sprites.clip(kind, clip_key);
+        let frame = clip.frame_at_time(scene.elapsed, Facing::Right);
+        let bounce = if scene.pose == BreakPose::Caught {
+            -(scene.elapsed * 14.0).sin().abs() * 0.04
+        } else {
+            (scene.elapsed * 3.0).sin() * 0.015
+        };
+        return div()
+            .relative()
+            .w(px(height))
+            .h(px(height))
+            .child(
+                img(frame)
+                    .absolute()
+                    .w_full()
+                    .h_full()
+                    .top(px(height * bounce))
+                    .object_fit(ObjectFit::Contain),
+            );
+    }
     let art = &sprites.play;
     let (frames, aspect) = if shared {
         (&art.shared_phone, 328.0 / 220.0)
@@ -330,7 +435,7 @@ pub fn figure(
     costume: Costume,
     height: f32,
     shared: bool,
-) -> gpui::Div {
+) -> gpui_kit::Div {
     let art = &sprites.play;
     let frame = |clip, index| sprites.clip(kind, clip).frame(index, Facing::Right);
     let (body, [x, y, w, h], dx, dy) = match costume {
@@ -391,9 +496,9 @@ pub fn figure(
                     .absolute()
                     .left(px(left * scale))
                     .top(px(150. * scale))
-                    .text_color(gpui::rgb(0xC95E43))
+                    .text_color(gpui_kit::rgb(0xC95E43))
                     .font_family("Segoe UI")
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .font_weight(gpui_kit::FontWeight::BOLD)
                     .text_size(px(40. * scale))
                     .line_height(px(39. * scale))
                     .child(if right { "»" } else { "«" }),
@@ -484,7 +589,8 @@ impl HidingSpot {
 }
 
 pub fn toggle_hide(cx: &mut App) {
-    if cx.global::<AppState>().play.hiding() {
+    let play = &cx.global::<AppState>().play;
+    if play.hiding() || play.opening_hide {
         cancel_hide(cx);
     } else {
         start_hide(cx, true);
@@ -494,7 +600,12 @@ pub fn toggle_hide(cx: &mut App) {
 fn start_hide(cx: &mut App, manual: bool) {
     let app = cx.global::<AppState>();
     let prefs = &app.save.preferences;
-    if app.play.hiding() || !prefs.display_mode.shows(BearKind::Yier) || prefs.click_through {
+    if app.play.hiding()
+        || app.play.opening_hide
+        || prefs.active_pack.is_solo()
+        || !prefs.display_mode.shows(BearKind::Yier)
+        || prefs.click_through
+    {
         return;
     }
     if app.duo_overlay.is_some() {
@@ -502,12 +613,13 @@ fn start_hide(cx: &mut App, manual: bool) {
     }
     let app = cx.global::<AppState>();
     let scale = app.save.preferences.scale;
+    let avoid_host = app.play.last_hide_host;
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
     let fraction = [0.23, 0.38, 0.62, 0.77][(seed / 1000 % 4) as usize];
-    let host = platform::find_hiding_window(fraction, 100.0 * scale);
+    let host = platform::find_hiding_window(fraction, 100.0 * scale, seed / 7919, avoid_host);
     // 自动玩法只在有适合的窗口时出现，手动开局可借任务栏藏身。
     if host.is_none() && !manual {
         return;
@@ -531,12 +643,21 @@ fn start_hide(cx: &mut App, manual: bool) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        #[cfg(target_os = "windows")]
-        windows_window_background: WindowsWindowBackground::Transparent,
+        inactive_frame_interval: Some(Duration::from_millis(16)),
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
+    let seq = {
+        let play = &mut cx.global_mut::<AppState>().play;
+        play.hide_seq = play.hide_seq.wrapping_add(1);
+        play.opening_hide = true;
+        play.hide_seq
+    };
     let started = Instant::now();
-    let handle = cx.open_window(options, move |window, cx| {
+    let host_hwnd = host.map(|t| t.hwnd);
+    let center_px = spot.x * spot.dpi;
+    let mischief = (seed / 4000).is_multiple_of(4);
+    let open_task = cx.open_window(options, move |window, cx| {
         let native = platform::extract_native_handle(window);
         if let Some(hwnd) = native {
             platform::configure_overlay_window(hwnd);
@@ -544,44 +665,72 @@ fn start_hide(cx: &mut App, manual: bool) {
         }
         cx.new(|cx| PeekView::new(native, spot, scale, art, started, cx))
     });
-    let Ok(window) = handle else { return };
-    let app = cx.global_mut::<AppState>();
-    app.play.breaks.dismiss();
-    app.play.round = Some(Round {
-        window,
-        started,
-        center_px: spot.x * spot.dpi,
-        mischief: (seed / 4000).is_multiple_of(4),
-        found: false,
-    });
-    if let Some(native) = app
-        .overlays
-        .get(&BearKind::Yier)
-        .and_then(|s| s.native_handle)
-    {
-        platform::set_window_visible(native, false);
-    }
-    state::refresh_companion_and_tray(cx);
+    cx.spawn(async move |cx| {
+        let result = open_task.await;
+        cx.update(|cx| {
+            let still_valid = {
+                let app = cx.global_mut::<AppState>();
+                app.play.opening_hide = false;
+                app.play.hide_seq == seq
+                    && app.play.round.is_none()
+                    && app.save.preferences.display_mode.shows(BearKind::Yier)
+                    && !app.save.preferences.click_through
+                    && app.save.preferences.typing_mode == TypingMode::Off
+                    && app.duo_overlay.is_none()
+            };
+            match result {
+                Ok(window) if still_valid => {
+                    dismiss_breaks(cx);
+                    let app = cx.global_mut::<AppState>();
+                    app.play.last_hide_host = host_hwnd;
+                    app.play.round = Some(Round {
+                        window,
+                        started,
+                        center_px,
+                        mischief,
+                        found: false,
+                    });
+                    if let Some(native) = app
+                        .overlays
+                        .get(&BearKind::Yier)
+                        .and_then(|s| s.native_handle)
+                    {
+                        platform::set_window_visible(native, false);
+                    }
+                    state::refresh_companion_and_tray(cx);
+                }
+                Ok(window) => {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+                Err(err) => {
+                    log::error!("failed to open hide-and-seek peek window: {err}");
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 pub fn cancel_hide(cx: &mut App) {
-    let app = cx.global_mut::<AppState>();
-    let Some(round) = app.play.round.take() else {
-        return;
+    let (round, yier_window) = {
+        let app = cx.global_mut::<AppState>();
+        app.play.hide_seq = app.play.hide_seq.wrapping_add(1);
+        app.play.opening_hide = false;
+        let Some(round) = app.play.round.take() else {
+            return;
+        };
+        app.play.next_hide = Instant::now() + NEXT_ROUND;
+        app.last_tietie_epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let restore_yier = (app.duo_typing.is_none() && app.duo_overlay.is_none())
+            .then(|| app.overlays.get(&BearKind::Yier).map(|s| s.window))
+            .flatten();
+        (round, restore_yier)
     };
-    app.play.next_hide = Instant::now() + NEXT_ROUND;
-    app.last_tietie_epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    if app.duo_typing.is_none()
-        && app.duo_overlay.is_none()
-        && let Some(native) = app
-            .overlays
-            .get(&BearKind::Yier)
-            .and_then(|s| s.native_handle)
-    {
-        platform::set_window_visible(native, true);
+    if let Some(yier) = yier_window {
+        let _ = yier.update(cx, |view, _, _| view.restore_after_hide());
     }
     let _ = round
         .window
@@ -724,18 +873,29 @@ impl Render for PeekView {
             let progress = (at.elapsed().as_secs_f32() / 0.30).min(1.0);
             return root.child(portrait(0., 83. * (1. - progress).powi(3)));
         }
+        // 外层热区略大于可见耳朵，小缩放倍率下也容易点中；内层仍按耳朵轮廓精确裁剪。
+        let pad_x = 4.0;
+        let pad_top = 6.0;
         root.children([(12.0, 0.0), (79.0, 1.6)].map(|(x, phase)| {
             let wiggle = (self.started.elapsed().as_secs_f32() * 4.0 + phase).sin() * 2.0;
             div()
                 .absolute()
-                .left(px(x * self.scale))
+                .left(px((x - pad_x) * self.scale))
                 .bottom_0()
-                .w(px(19.0 * self.scale))
-                .h(px(15.5 * self.scale))
-                .overflow_hidden()
+                .w(px((19.0 + pad_x * 2.0) * self.scale))
+                .h(px((15.5 + pad_top) * self.scale))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::found))
-                .child(portrait(x, -wiggle))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pad_x * self.scale))
+                        .bottom_0()
+                        .w(px(19.0 * self.scale))
+                        .h(px(15.5 * self.scale))
+                        .overflow_hidden()
+                        .child(portrait(x, -wiggle)),
+                )
         }))
     }
 }

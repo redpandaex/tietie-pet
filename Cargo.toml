@@ -7,7 +7,6 @@ members = [
     "crates/tietie-agent",
     "crates/tietie-app",
 ]
-exclude = ["patches/gpui_ce_render"]
 default-members = ["crates/tietie-app"]
 
 [workspace.package]
@@ -18,26 +17,37 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
-gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["windows-manifest"] }
-gpui_platform = { package = "gpui_ce_platform", version = "0.3.0" }
-gpui_windows = { package = "gpui_ce_windows", version = "0.3.0", default-features = false }
-gpui-tray = { version = "0.3.0", default-features = false, features = ["gpui-ce", "menu-state"] }
-image = { version = "0.25.5", default-features = false, features = ["png", "webp"] }
+async-channel = "2.5"
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+image = { version = "0.25.5", default-features = false, features = ["png", "webp", "gif", "jpeg", "bmp"] }
 log = "0.4"
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 smallvec = "1.15"
 toml = "0.8"
+windows-core = "0.62"
 windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -52,6 +62,3 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-[patch.crates-io]
-gpui_ce_render = { path = "patches/gpui_ce_render" }

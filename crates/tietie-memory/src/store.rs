@@ -56,13 +56,16 @@ impl ProfileStore for JsonProfileStore {
         let tmp_path = self.path.with_extension("json.tmp");
         fs::write(&tmp_path, json)
             .with_context(|| format!("failed to write temp profile at {}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &self.path).with_context(|| {
-            format!(
-                "failed to replace profile at {} from {}",
-                self.path.display(),
-                tmp_path.display()
-            )
-        })?;
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to replace profile at {} from {}",
+                    self.path.display(),
+                    tmp_path.display()
+                )
+            });
+        }
         Ok(())
     }
 }

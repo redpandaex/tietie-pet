@@ -330,6 +330,17 @@ impl PetSimulation {
     }
 
     pub fn start_nap(&mut self) {
+        let duration = 5.0 + self.next_unit_f32() * 4.0;
+        self.start_nap_for(duration);
+    }
+
+    /// 手动触发的小睡持续更久（约 24~32 秒），轻点或其它互动可随时叫醒。
+    pub fn start_manual_nap(&mut self) {
+        let duration = 24.0 + self.next_unit_f32() * 8.0;
+        self.start_nap_for(duration);
+    }
+
+    fn start_nap_for(&mut self, duration_secs: f32) {
         if matches!(self.action, PetAction::Drag | PetAction::Fall) {
             return;
         }
@@ -337,7 +348,19 @@ impl PetSimulation {
         self.bubble = None;
         self.bubble_remaining = 0.0;
         self.set_action(PetAction::Sleep);
-        self.next_decision_at = 5.0 + self.next_unit_f32() * 4.0;
+        self.next_decision_at = duration_secs;
+    }
+
+    /// 仅推进气泡倒计时（供单熊键盘、捉迷藏或小剧场期间使用，避免冻结过期气泡）。
+    pub fn tick_bubble(&mut self, raw_dt: f32) {
+        let dt = raw_dt.clamp(0.001, 0.05);
+        if self.bubble_remaining > 0.0 {
+            self.bubble_remaining -= dt;
+            if self.bubble_remaining <= 0.0 {
+                self.bubble = None;
+                self.bubble_remaining = 0.0;
+            }
+        }
     }
 
     /// 轻点摸头 / 连续戳互动。
@@ -649,6 +672,9 @@ impl PetSimulation {
     fn set_action(&mut self, next: PetAction) {
         self.action = next;
         self.state_elapsed = 0.0;
+        if self.motion_time > 3600.0 && matches!(next, PetAction::Idle) {
+            self.motion_time = 0.0;
+        }
     }
 
     /// 轻量确定性 Xorshift32，避免核心 crate 强依赖外部 RNG。
@@ -727,6 +753,24 @@ mod tests {
         sim.begin_drag();
         sim.start_nap();
         assert_eq!(sim.action, PetAction::Drag);
+    }
+
+    #[test]
+    fn manual_nap_lasts_longer_and_tick_bubble_expires_without_moving() {
+        let mut sim =
+            PetSimulation::new(BearKind::Yier, WorkArea::default(), 400.0, PetConfig::default());
+        sim.start_manual_nap();
+        for _ in 0..240 {
+            sim.step(0.05);
+        }
+        assert_eq!(sim.action, PetAction::Sleep);
+        sim.show_bubble("测试气泡", 0.1);
+        let pos = (sim.x, sim.y);
+        sim.tick_bubble(0.05);
+        assert!(sim.bubble.is_some());
+        sim.tick_bubble(0.05);
+        assert!(sim.bubble.is_none());
+        assert_eq!((sim.x, sim.y), pos);
     }
 
     #[test]

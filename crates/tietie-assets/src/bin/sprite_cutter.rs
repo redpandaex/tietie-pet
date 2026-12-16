@@ -11,8 +11,9 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{Rgba, RgbaImage};
+use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 
 const OUT_SIZE: u32 = 256;
 const BASELINE_Y: u32 = 236;
@@ -55,6 +56,15 @@ fn main() -> Result<()> {
                 bail!("Usage: sprite_cutter import_typing_bongo <sheets_dir> <assets_dir>");
             }
             import_typing_bongo_pack(Path::new(&args[2]), Path::new(&args[3]))
+        }
+        "clean_png" => {
+            if args.len() < 3 {
+                bail!("Usage: sprite_cutter clean_png <file.png>...");
+            }
+            for p in &args[2..] {
+                clean_png_file(Path::new(p))?;
+            }
+            Ok(())
         }
         other => bail!("unknown subcommand: {other}"),
     }
@@ -1061,11 +1071,44 @@ fn fit_centered(trimmed: &RgbaImage, canvas_size: u32, inner_max: u32) -> RgbaIm
     canvas
 }
 
+fn clean_png_file(path: &Path) -> Result<()> {
+    let before = fs::metadata(path)?.len();
+    let mut img = image::open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?
+        .to_rgba8();
+    let mut cleaned_px = 0usize;
+    for px in img.pixels_mut() {
+        if px.0[3] == 0 && (px.0[0] != 0 || px.0[1] != 0 || px.0[2] != 0) {
+            px.0 = [0, 0, 0, 0];
+            cleaned_px += 1;
+        }
+    }
+    save_png(&img, path)?;
+    let after = fs::metadata(path)?.len();
+    println!(
+        "{}: {:.1} KB -> {:.1} KB (saved {:.1} KB, zeroed {} transparent px)",
+        path.display(),
+        before as f64 / 1024.0,
+        after as f64 / 1024.0,
+        (before as i64 - after as i64) as f64 / 1024.0,
+        cleaned_px
+    );
+    Ok(())
+}
+
 fn save_png(img: &RgbaImage, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    img.save(path)
-        .with_context(|| format!("failed to save {}", path.display()))?;
+    let file = fs::File::create(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    let encoder = PngEncoder::new_with_quality(
+        std::io::BufWriter::new(file),
+        CompressionType::Best,
+        PngFilterType::Adaptive,
+    );
+    encoder
+        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
+        .with_context(|| format!("failed to encode {}", path.display()))?;
     Ok(())
 }

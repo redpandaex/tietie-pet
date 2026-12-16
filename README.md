@@ -4,7 +4,7 @@
 
 - **主角**：**一二（白熊）** 与 **布布（棕熊）**
 - **架构**：Cargo Workspace 解耦设计（`tietie-core` / `tietie-memory` / `tietie-assets` / `tietie-app` / 可选 `tietie-agent`）
-- **UI & 系统底座**：`gpui-ce 0.3`（DirectX / DirectComposition 透明无边框置顶浮窗）+ `gpui-tray 0.3`（原生 Win32 托盘菜单）+ Win32 平台适配（`WS_EX_TRANSPARENT` 一键防打扰鼠标穿透、`SetWindowPos` 平滑移动、任务栏工作区自适应）
+- **UI & 系统底座**：`gpui-kit 1.0`（官方 `gpui 0.3` Direct3D 11 / DirectComposition 透明无边框置顶浮窗 + `gpui-component 1.0` 组件根层）+ 自研 Win32 原生系统托盘与平台适配（`WS_EX_TRANSPARENT` 一键防打扰鼠标穿透、`SetWindowPos` 平滑移动、任务栏工作区自适应、Win11 Mica 伴生面板）
 
 ## 快速启动
 

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{BearKind, DuoSceneKind, SnackKind};
+use crate::{BearKind, DuoSceneKind, PackId, SnackKind};
 
 /// 四维日常状态（0 ~ 100）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -71,6 +71,10 @@ impl VitalStats {
             DuoSceneKind::SnackShare => {
                 self.fullness += 18.0;
                 self.mood += 14.0;
+            }
+            DuoSceneKind::Dance => {
+                self.mood += 12.0;
+                self.energy += 3.0;
             }
         }
         self.clamp_all();
@@ -229,6 +233,7 @@ impl GrowthProfile {
         self.bond_exp += match scene {
             DuoSceneKind::Hug => 6,
             DuoSceneKind::SnackShare => 9,
+            DuoSceneKind::Dance => 7,
         };
         self.stats.on_duo_scene(scene);
         self.personality.clingy += 0.8;
@@ -357,6 +362,58 @@ pub fn ambient_line(
             "一二，过来贴贴~",
             "累了就靠过来歇一会",
         ],
+    };
+    pool[seed % pool.len()]
+}
+
+/// 按当前角色包、槽位与主导性格生成本地离线随机气泡台词。
+pub fn ambient_line_for_pack(
+    pack: PackId,
+    kind: BearKind,
+    personality: PersonalityKind,
+    mood: f32,
+    seed: usize,
+) -> &'static str {
+    if pack == PackId::YierBubu {
+        return ambient_line(kind, personality, mood, seed);
+    }
+    if mood < 35.0 {
+        return match (pack, kind) {
+            (PackId::LuluLumei, BearKind::Yier) => "橘子快歪了，摸摸噜噜扶正吧…",
+            (PackId::LuluLumei, BearKind::Bubu) => "噜妹有点委屈，想贴贴…",
+            (PackId::Nailong, _) => "奶龙肚子咕咕叫，想被哄哄…",
+            (PackId::Maltese, BearKind::Yier) => "小白耷拉耳朵了，摸摸头嘛…",
+            (PackId::Maltese, BearKind::Bubu) => "小金毛靠过来陪你歇一会吧",
+            (PackId::YierBubu, _) => unreachable!(),
+        };
+    }
+    let pool: [&'static str; 3] = match (pack, kind) {
+        (PackId::LuluLumei, BearKind::Yier) => [
+            "天塌下来有顶橘子撑着，淡定~",
+            "噜噜正在桌面保持绝对松弛感",
+            "工作累了就发呆三秒吧~",
+        ],
+        (PackId::LuluLumei, BearKind::Bubu) => [
+            "噜妹今天穿了最喜欢的草莓裙~",
+            "噜噜你看，主人在认真忙呢！",
+            "戳戳噜妹就会笑起来哦~",
+        ],
+        (PackId::Nailong, _) => [
+            "我是奶龙！今天也要大口干饭！",
+            "嘿嘿，桌面巡逻一圈没发现零食~",
+            "加油加油，奶龙用圆肚皮为你打气！",
+        ],
+        (PackId::Maltese, BearKind::Yier) => [
+            "小白想和你和小金毛一起贴贴~",
+            "甩甩耳朵，今天桌面好舒服汪！",
+            "别只盯屏幕啦，看看小白嘛~",
+        ],
+        (PackId::Maltese, BearKind::Bubu) => [
+            "小金毛稳稳守在桌面角落陪你~",
+            "小白慢点跑，别摔着啦",
+            "一步一步来，有好朋友陪你呢！",
+        ],
+        (PackId::YierBubu, _) => unreachable!(),
     };
     pool[seed % pool.len()]
 }

@@ -1,0 +1,68 @@
+version = 1
+canvas_size = 256
+baseline_y = 236
+default_facing = "right"
+
+[characters.nailong]
+display_name = "奶龙"
+species = "dragon"
+
+[characters.nailong.clips.idle]
+fps = 2.381
+looping = true
+frames = ["sprites/nailong/idle.gif"]
+
+[characters.nailong.clips.walk]
+fps = 9.756
+looping = true
+frames = ["sprites/nailong/walk.gif"]
+
+[characters.nailong.clips.drag]
+fps = 8.889
+looping = true
+frames = ["sprites/nailong/drag.gif"]
+
+[characters.nailong.clips.happy]
+fps = 6.557
+looping = true
+frames = ["sprites/nailong/happy.gif"]
+
+[characters.nailong.clips.angry]
+fps = 7.547
+looping = true
+frames = ["sprites/nailong/angry.gif"]
+
+[characters.nailong.clips.sleep]
+fps = 1.258
+looping = true
+frames = ["sprites/nailong/sleep.gif"]
+
+[characters.nailong.clips.eat]
+fps = 3.509
+looping = true
+frames = ["sprites/nailong/eat.gif"]
+
+[characters.nailong.clips.dance]
+fps = 8.0
+looping = true
+frames = ["sprites/nailong/dance.gif"]
+
+[characters.nailong.clips.hot]
+fps = 7.547
+looping = true
+frames = ["sprites/nailong/hot.gif"]
+
+[characters.nailong.clips.hold]
+fps = 2.372
+looping = true
+frames = ["sprites/nailong/hold.gif"]
+
+[characters.nailong.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/nailong/type_normal_01.png",
+    "sprites/nailong/type_normal_02.png",
+    "sprites/nailong/type_normal_03.png",
+    "sprites/nailong/type_normal_04.png",
+]

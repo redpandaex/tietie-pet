@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
-use tietie_core::{DisplayMode, GrowthProfile, KeyboardFacing, TypingMode};
+use tietie_core::{DisplayMode, GrowthProfile, KeyboardFacing, PackId, TypingMode};
 
 /// 用户桌面体验偏好。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PetPreferences {
+    /// 当前激活的桌宠角色包（默认一二 & 布布，可热切换噜噜 & 噜妹 / 奶龙 / 线条小狗）。
+    #[serde(default)]
+    pub active_pack: PackId,
     pub display_mode: DisplayMode,
     pub patrol_enabled: bool,
     pub click_through: bool,
@@ -25,6 +28,16 @@ pub struct PetPreferences {
     /// 连续打字触发微汗的时长（秒；0 表示关闭流汗，默认 30）。
     #[serde(default = "default_typing_sweat_secs")]
     pub typing_sweat_secs: u32,
+    /// 是否开启系统音乐踩点律动与键盘频谱灯条（纯本地 WASAPI Loopback，不碰麦克风）。
+    #[serde(default = "default_true")]
+    pub music_groove_enabled: bool,
+    /// 是否开启桌面环境共鸣（电脑发烫/低电量/编码共鸣/会议潜伏/锁屏解锁抓包）。
+    #[serde(default = "default_true")]
+    pub env_awareness_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_water_reminder_mins() -> u32 {
@@ -42,6 +55,7 @@ fn default_typing_sweat_secs() -> u32 {
 impl Default for PetPreferences {
     fn default() -> Self {
         Self {
+            active_pack: PackId::default(),
             display_mode: DisplayMode::Dual,
             patrol_enabled: true,
             click_through: false,
@@ -52,6 +66,8 @@ impl Default for PetPreferences {
             typing_mode: TypingMode::Off,
             keyboard_facing: KeyboardFacing::default(),
             typing_sweat_secs: default_typing_sweat_secs(),
+            music_groove_enabled: true,
+            env_awareness_enabled: true,
         }
     }
 }

@@ -1,0 +1,156 @@
+version = 1
+canvas_size = 256
+baseline_y = 236
+default_facing = "right"
+
+[characters.xiaobai]
+display_name = "小白"
+species = "maltese"
+
+[characters.xiaobai.clips.idle]
+fps = 2.643
+looping = true
+frames = ["sprites/xiaobai/idle.gif"]
+
+[characters.xiaobai.clips.walk]
+fps = 10.000
+looping = true
+frames = ["sprites/xiaobai/walk.gif"]
+
+[characters.xiaobai.clips.drag]
+fps = 6.250
+looping = true
+frames = ["sprites/xiaobai/drag.gif"]
+
+[characters.xiaobai.clips.happy]
+fps = 6.061
+looping = true
+frames = ["sprites/xiaobai/happy.gif"]
+
+[characters.xiaobai.clips.angry]
+fps = 4.301
+looping = true
+frames = ["sprites/xiaobai/angry.gif"]
+
+[characters.xiaobai.clips.sleep]
+fps = 1.180
+looping = true
+frames = ["sprites/xiaobai/sleep.gif"]
+
+[characters.xiaobai.clips.eat]
+fps = 3.774
+looping = true
+frames = ["sprites/xiaobai/eat.gif"]
+
+[characters.xiaobai.clips.dance]
+fps = 8.000
+looping = true
+frames = ["sprites/xiaobai/dance.gif"]
+
+[characters.xiaobai.clips.hot]
+fps = 6.897
+looping = true
+frames = ["sprites/xiaobai/hot.gif"]
+
+[characters.xiaobai.clips.hold]
+fps = 2.230
+looping = true
+frames = ["sprites/xiaobai/hold.gif"]
+
+[characters.xiaobai.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/xiaobai/type_normal_01.png",
+    "sprites/xiaobai/type_normal_02.png",
+    "sprites/xiaobai/type_normal_03.png",
+    "sprites/xiaobai/type_normal_04.png",
+]
+
+[characters.jinmao]
+display_name = "小金毛"
+species = "golden_retriever"
+
+[characters.jinmao.clips.idle]
+fps = 2.643
+looping = true
+frames = ["sprites/jinmao/idle.gif"]
+
+[characters.jinmao.clips.walk]
+fps = 10.000
+looping = true
+frames = ["sprites/jinmao/walk.gif"]
+
+[characters.jinmao.clips.drag]
+fps = 6.250
+looping = true
+frames = ["sprites/jinmao/drag.gif"]
+
+[characters.jinmao.clips.happy]
+fps = 6.061
+looping = true
+frames = ["sprites/jinmao/happy.gif"]
+
+[characters.jinmao.clips.angry]
+fps = 4.301
+looping = true
+frames = ["sprites/jinmao/angry.gif"]
+
+[characters.jinmao.clips.sleep]
+fps = 1.180
+looping = true
+frames = ["sprites/jinmao/sleep.gif"]
+
+[characters.jinmao.clips.eat]
+fps = 3.774
+looping = true
+frames = ["sprites/jinmao/eat.gif"]
+
+[characters.jinmao.clips.dance]
+fps = 8.000
+looping = true
+frames = ["sprites/jinmao/dance.gif"]
+
+[characters.jinmao.clips.hot]
+fps = 6.897
+looping = true
+frames = ["sprites/jinmao/hot.gif"]
+
+[characters.jinmao.clips.hold]
+fps = 2.230
+looping = true
+frames = ["sprites/jinmao/hold.gif"]
+
+[characters.jinmao.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/jinmao/type_normal_01.png",
+    "sprites/jinmao/type_normal_02.png",
+    "sprites/jinmao/type_normal_03.png",
+    "sprites/jinmao/type_normal_04.png",
+]
+
+[duo.clips.hug]
+fps = 4.255
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = ["sprites/duo/hug.gif"]
+
+[duo.clips.snack]
+fps = 3.704
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = ["sprites/duo/snack.gif"]
+
+[duo.clips.dance]
+fps = 8.000
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = ["sprites/duo/dance.gif"]

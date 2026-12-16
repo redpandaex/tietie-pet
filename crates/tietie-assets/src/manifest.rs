@@ -116,8 +116,8 @@ mod tests {
             }
         }
         let duo = manifest.duo.as_ref().expect("duo manifest should exist");
-        assert_eq!(duo.clips["type_normal"].frames.len(), 4);
-        assert_eq!(duo.clips["type_sweat"].frames.len(), 4);
+        assert_eq!(duo.clips["hug"].frames.len(), 4);
+        assert_eq!(duo.clips["snack"].frames.len(), 4);
         for clip in duo.clips.values() {
             for rel in &clip.frames {
                 assert!(

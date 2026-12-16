@@ -1,0 +1,156 @@
+version = 1
+canvas_size = 256
+baseline_y = 236
+default_facing = "right"
+
+[characters.lulu]
+display_name = "噜噜"
+species = "capybara"
+
+[characters.lulu.clips.idle]
+fps = 2.752
+looping = true
+frames = ["sprites/lulu/idle.gif"]
+
+[characters.lulu.clips.walk]
+fps = 9.756
+looping = true
+frames = ["sprites/lulu/walk.gif"]
+
+[characters.lulu.clips.drag]
+fps = 7.692
+looping = true
+frames = ["sprites/lulu/drag.gif"]
+
+[characters.lulu.clips.happy]
+fps = 6.780
+looping = true
+frames = ["sprites/lulu/happy.gif"]
+
+[characters.lulu.clips.angry]
+fps = 4.124
+looping = true
+frames = ["sprites/lulu/angry.gif"]
+
+[characters.lulu.clips.sleep]
+fps = 1.231
+looping = true
+frames = ["sprites/lulu/sleep.gif"]
+
+[characters.lulu.clips.eat]
+fps = 3.008
+looping = true
+frames = ["sprites/lulu/eat.gif"]
+
+[characters.lulu.clips.dance]
+fps = 8.000
+looping = true
+frames = ["sprites/lulu/dance.gif"]
+
+[characters.lulu.clips.hot]
+fps = 7.692
+looping = true
+frames = ["sprites/lulu/hot.gif"]
+
+[characters.lulu.clips.hold]
+fps = 2.335
+looping = true
+frames = ["sprites/lulu/hold.gif"]
+
+[characters.lulu.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/lulu/type_normal_01.png",
+    "sprites/lulu/type_normal_02.png",
+    "sprites/lulu/type_normal_03.png",
+    "sprites/lulu/type_normal_04.png",
+]
+
+[characters.lumei]
+display_name = "噜妹"
+species = "capybara"
+
+[characters.lumei.clips.idle]
+fps = 2.752
+looping = true
+frames = ["sprites/lumei/idle.gif"]
+
+[characters.lumei.clips.walk]
+fps = 9.756
+looping = true
+frames = ["sprites/lumei/walk.gif"]
+
+[characters.lumei.clips.drag]
+fps = 7.692
+looping = true
+frames = ["sprites/lumei/drag.gif"]
+
+[characters.lumei.clips.happy]
+fps = 6.780
+looping = true
+frames = ["sprites/lumei/happy.gif"]
+
+[characters.lumei.clips.angry]
+fps = 4.124
+looping = true
+frames = ["sprites/lumei/angry.gif"]
+
+[characters.lumei.clips.sleep]
+fps = 1.231
+looping = true
+frames = ["sprites/lumei/sleep.gif"]
+
+[characters.lumei.clips.eat]
+fps = 3.008
+looping = true
+frames = ["sprites/lumei/eat.gif"]
+
+[characters.lumei.clips.dance]
+fps = 8.000
+looping = true
+frames = ["sprites/lumei/dance.gif"]
+
+[characters.lumei.clips.hot]
+fps = 7.692
+looping = true
+frames = ["sprites/lumei/hot.gif"]
+
+[characters.lumei.clips.hold]
+fps = 2.335
+looping = true
+frames = ["sprites/lumei/hold.gif"]
+
+[characters.lumei.clips.type_normal]
+fps = 1.0
+looping = false
+frames = [
+    "sprites/lumei/type_normal_01.png",
+    "sprites/lumei/type_normal_02.png",
+    "sprites/lumei/type_normal_03.png",
+    "sprites/lumei/type_normal_04.png",
+]
+
+[duo.clips.hug]
+fps = 3.226
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = ["sprites/duo/hug.gif"]
+
+[duo.clips.snack]
+fps = 2.353
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = ["sprites/duo/snack.gif"]
+
+[duo.clips.dance]
+fps = 8.000
+looping = true
+canvas_width = 384
+canvas_height = 256
+baseline_y = 236
+frames = ["sprites/duo/dance.gif"]

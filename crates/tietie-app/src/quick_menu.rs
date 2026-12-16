@@ -6,19 +6,20 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{
+use gpui_kit::{
     BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, Subscription, Window,
     div, img, prelude::*, px, rgb, rgba, svg,
 };
-use tietie_core::{BearKind, DisplayMode, KeyboardFacing, SnackKind, TypingMode};
+use tietie_core::{BearKind, DisplayMode, KeyboardFacing, PackId, SnackKind, TypingMode};
 use tietie_memory::PetPreferences;
 
 use crate::play;
+use crate::pocket;
 use crate::sprites::SpriteCache;
 use crate::state::{self, AppState, ReminderRuntime};
 
-pub const QUICK_MENU_W: f32 = 244.0;
-pub const QUICK_MENU_H: f32 = 252.0;
+pub const QUICK_MENU_W: f32 = 252.0;
+pub const QUICK_MENU_H: f32 = 316.0;
 
 const BG_CARD: u32 = 0xFFFCF8;
 const BORDER_CARD: u32 = 0xE6D7C9;
@@ -103,17 +104,14 @@ impl Render for QuickMenuView {
                 .child("桌宠设置");
             settings_page(prefs).into_any_element()
         } else {
+            let pack = prefs.active_pack;
+            let eff_mode = pack.effective_display_mode(prefs.display_mode);
             for kind in [BearKind::Yier, BearKind::Bubu] {
-                if prefs.display_mode.shows(kind) {
+                if pack.shows(eff_mode, kind) {
                     heading = heading.child(mini_portrait(app.sprites.portrait(kind), 25.0));
                 }
             }
-            let title = match prefs.display_mode {
-                DisplayMode::Dual => "一二和布布",
-                DisplayMode::YierOnly => "一二",
-                DisplayMode::BubuOnly => "布布",
-            };
-            heading = heading.child(title);
+            heading = heading.child(pack.display_mode_title(eff_mode));
             interaction_page(
                 prefs,
                 app.reminders,
@@ -142,12 +140,12 @@ impl Render for QuickMenuView {
                     .flex_col()
                     .gap(px(5.0))
                     .rounded(px(14.0))
-                    .rounded_smoothing(0.6)
                     .bg(rgb(BG_CARD))
                     .border_1()
                     .border_color(rgb(BORDER_CARD))
                     .shadow(vec![
-                        BoxShadow::new(px(0.0), px(2.0), rgba(0x3C292225)).blur_radius(px(7.0)),
+                        BoxShadow::new(px(0.0), px(2.0), rgba(0x3C292225).into())
+                            .blur_radius(px(7.0)),
                     ])
                     .child(
                         div()
@@ -193,7 +191,10 @@ fn interaction_page(
     hiding: bool,
     sprites: &SpriteCache,
 ) -> impl IntoElement {
-    let can_hug = prefs.display_mode == DisplayMode::Dual && !duo_active;
+    let pack = prefs.active_pack;
+    let eff_mode = pack.effective_display_mode(prefs.display_mode);
+    let can_hug = !pack.is_solo() && eff_mode == DisplayMode::Dual && !duo_active;
+    let can_hide = !pack.is_solo() && eff_mode.shows(BearKind::Yier) && !prefs.click_through;
     div()
         .flex_1()
         .w_full()
@@ -277,21 +278,28 @@ fn interaction_page(
                     state::close_quick_menu(cx);
                     play::start_nap(cx);
                 }))
-                .when(
-                    prefs.display_mode.shows(BearKind::Yier) && !prefs.click_through,
-                    |row| {
-                        row.child(footer_btn(
-                            "qm-hide",
-                            if hiding { "叫回来" } else { "捉迷藏" },
-                            ACCENT,
-                            BG_HOVER,
-                            |cx| {
-                                state::close_quick_menu(cx);
-                                play::toggle_hide(cx);
-                            },
-                        ))
+                .when(can_hide, |row| {
+                    row.child(footer_btn(
+                        "qm-hide",
+                        if hiding { "叫回来" } else { "捉迷藏" },
+                        ACCENT,
+                        BG_HOVER,
+                        |cx| {
+                            state::close_quick_menu(cx);
+                            play::toggle_hide(cx);
+                        },
+                    ))
+                })
+                .child(footer_btn(
+                    "qm-pocket",
+                    "随身兜",
+                    ACCENT,
+                    BG_HOVER,
+                    |cx| {
+                        state::close_quick_menu(cx);
+                        pocket::toggle_pocket_window(cx);
                     },
-                )
+                ))
                 .child(footer_btn(
                     "qm-panel",
                     "面板",
@@ -303,6 +311,23 @@ fn interaction_page(
 }
 
 fn settings_page(prefs: &PetPreferences) -> impl IntoElement {
+    let pack = prefs.active_pack;
+    let solo = pack.is_solo();
+    let eff_mode = pack.effective_display_mode(prefs.display_mode);
+    let eff_typing = pack.effective_typing_mode(prefs.typing_mode);
+    let typing_items: Vec<(&'static str, &'static str, TypingMode)> = if solo {
+        vec![
+            ("qm-typing-off", "关闭", TypingMode::Off),
+            ("qm-typing-solo", "单宠键盘", TypingMode::Solo),
+        ]
+    } else {
+        vec![
+            ("qm-typing-off", "关", TypingMode::Off),
+            ("qm-typing-solo", "单宠", TypingMode::Solo),
+            ("qm-typing-duo", "双宠", TypingMode::DuoShared),
+        ]
+    };
+
     div()
         .flex_1()
         .w_full()
@@ -310,39 +335,58 @@ fn settings_page(prefs: &PetPreferences) -> impl IntoElement {
         .flex_col()
         .justify_between()
         .child(inline_segment_row(
-            "键盘",
+            "形象",
             settings_track().children(
                 [
-                    ("qm-typing-off", "关", TypingMode::Off),
-                    ("qm-typing-solo", "单熊", TypingMode::Solo),
-                    ("qm-typing-duo", "双熊", TypingMode::DuoShared),
+                    ("qm-pk-yb", "一二", PackId::YierBubu),
+                    ("qm-pk-ll", "噜噜", PackId::LuluLumei),
+                    ("qm-pk-nl", "奶龙", PackId::Nailong),
+                    ("qm-pk-mt", "小狗", PackId::Maltese),
                 ]
-                .map(|(id, label, mode)| {
-                    segment_btn(id, label, mode == prefs.typing_mode, move |cx| {
-                        state::set_typing_mode(mode, cx)
+                .map(|(id, label, p)| {
+                    segment_btn(id, label, pack == p, move |cx| {
+                        state::set_active_pack(p, cx)
                     })
                 }),
             ),
+        ))
+        .child(inline_segment_row(
+            "键盘",
+            settings_track().children(typing_items.into_iter().map(|(id, label, mode)| {
+                segment_btn(id, label, mode == eff_typing, move |cx| {
+                    state::set_typing_mode(mode, cx)
+                })
+            })),
         ))
         .child(inline_segment_row(
             "朝向",
             keyboard_facing_selector(prefs.keyboard_facing),
         ))
-        .child(inline_segment_row(
-            "角色",
-            settings_track().children(
-                [
-                    ("qm-mode-dual", "双熊", DisplayMode::Dual),
-                    ("qm-mode-yier", "一二", DisplayMode::YierOnly),
-                    ("qm-mode-bubu", "布布", DisplayMode::BubuOnly),
-                ]
-                .map(|(id, label, mode)| {
-                    segment_btn(id, label, mode == prefs.display_mode, move |cx| {
-                        state::set_display_mode(mode, cx)
-                    })
-                }),
-            ),
-        ))
+        .when(!solo, |col| {
+            col.child(inline_segment_row(
+                "显示",
+                settings_track().children(
+                    [
+                        ("qm-mode-dual", pack.mode_short_label(DisplayMode::Dual), DisplayMode::Dual),
+                        (
+                            "qm-mode-yier",
+                            pack.mode_short_label(DisplayMode::YierOnly),
+                            DisplayMode::YierOnly,
+                        ),
+                        (
+                            "qm-mode-bubu",
+                            pack.mode_short_label(DisplayMode::BubuOnly),
+                            DisplayMode::BubuOnly,
+                        ),
+                    ]
+                    .map(|(id, label, mode)| {
+                        segment_btn(id, label, mode == eff_mode, move |cx| {
+                            state::set_display_mode(mode, cx)
+                        })
+                    }),
+                ),
+            ))
+        })
         .child(inline_segment_row(
             "尺寸",
             settings_track().children(
@@ -374,6 +418,24 @@ fn settings_page(prefs: &PetPreferences) -> impl IntoElement {
                     })
                 }),
             ),
+        ))
+        .child(toggle_row(
+            "qm-music",
+            "音乐踩点律动",
+            prefs.music_groove_enabled,
+            |cx| {
+                let next = !cx.global::<AppState>().save.preferences.music_groove_enabled;
+                state::set_music_groove_enabled(next, cx);
+            },
+        ))
+        .child(toggle_row(
+            "qm-env",
+            "桌面环境共鸣",
+            prefs.env_awareness_enabled,
+            |cx| {
+                let next = !cx.global::<AppState>().save.preferences.env_awareness_enabled;
+                state::set_env_awareness_enabled(next, cx);
+            },
         ))
         .child(divider())
         .child(
@@ -415,7 +477,7 @@ pub fn keyboard_facing_selector(current: KeyboardFacing) -> impl IntoElement {
     )
 }
 
-fn settings_track() -> gpui::Div {
+fn settings_track() -> gpui_kit::Div {
     div()
         .flex_1()
         .h(px(27.0))
@@ -428,7 +490,7 @@ fn settings_track() -> gpui::Div {
         .border_color(rgb(TRACK_BORDER))
 }
 
-fn mini_portrait(image: std::sync::Arc<gpui::RenderImage>, size: f32) -> impl IntoElement {
+fn mini_portrait(image: std::sync::Arc<gpui_kit::RenderImage>, size: f32) -> impl IntoElement {
     img(image)
         .size(px(size))
         .object_fit(ObjectFit::Contain)
@@ -448,7 +510,7 @@ fn interaction_btn(
     label: &'static str,
     icon: impl IntoElement,
     highlighted: bool,
-    on_click: fn(&mut gpui::App),
+    on_click: fn(&mut gpui_kit::App),
 ) -> impl IntoElement {
     let (bg, border) = if highlighted {
         (BG_SELECTED, BORDER_SELECTED)
@@ -571,7 +633,7 @@ fn segment_btn(
     id: &'static str,
     label: &'static str,
     active: bool,
-    on_click: impl Fn(&mut gpui::App) + Copy + 'static,
+    on_click: impl Fn(&mut gpui_kit::App) + Copy + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -638,7 +700,7 @@ fn toggle_row(
     id: &'static str,
     label: &'static str,
     enabled: bool,
-    on_click: fn(&mut gpui::App),
+    on_click: fn(&mut gpui_kit::App),
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -680,7 +742,7 @@ fn footer_btn(
     label: &'static str,
     ink: u32,
     hover_bg: u32,
-    on_click: fn(&mut gpui::App),
+    on_click: fn(&mut gpui_kit::App),
 ) -> impl IntoElement {
     div()
         .id(id)

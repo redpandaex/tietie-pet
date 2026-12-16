@@ -28,14 +28,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateIcon, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic,
-    IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_SETICON, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CallWindowProcW, CreateIcon, DestroyIcon, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_WNDPROC, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IsIconic, IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETICON, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
@@ -61,7 +61,7 @@ pub fn try_activate_control_window(handle: NativeWindowHandle) -> bool {
     }
 }
 
-pub fn extract_native_handle(window: &gpui::Window) -> Option<NativeWindowHandle> {
+pub fn extract_native_handle(window: &gpui_kit::Window) -> Option<NativeWindowHandle> {
     let raw = HasWindowHandle::window_handle(window).ok()?;
     match raw.as_raw() {
         RawWindowHandle::Win32(win32) => Some(NativeWindowHandle(win32.hwnd.get())),
@@ -215,11 +215,58 @@ unsafe fn disable_dwm_frame(hwnd: HWND) {
     };
 }
 
+fn cached_companion_hicon(
+    load_rgba: impl FnOnce() -> Vec<u8>,
+    icon_width: u32,
+    icon_height: u32,
+) -> Option<isize> {
+    static COMPANION_HICON: OnceLock<isize> = OnceLock::new();
+    if let Some(&cached) = COMPANION_HICON.get() {
+        return (cached != 0).then_some(cached);
+    }
+    let icon_rgba = load_rgba();
+    let expected_len = (icon_width as usize)
+        .saturating_mul(icon_height as usize)
+        .saturating_mul(4);
+    if icon_width == 0 || icon_height == 0 || icon_rgba.len() != expected_len {
+        return None;
+    }
+    let mut xor = Vec::with_capacity(icon_rgba.len());
+    for px in icon_rgba.as_chunks::<4>().0 {
+        xor.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    let mask_stride = (icon_width.div_ceil(32) as usize).saturating_mul(4);
+    let and_mask = vec![0_u8; mask_stride.saturating_mul(icon_height as usize)];
+    let hicon = unsafe {
+        CreateIcon(
+            None,
+            icon_width as i32,
+            icon_height as i32,
+            1,
+            32,
+            and_mask.as_ptr(),
+            xor.as_ptr(),
+        )
+    }
+    .ok()?;
+    let raw = hicon.0 as isize;
+    if raw == 0 {
+        return None;
+    }
+    if COMPANION_HICON.set(raw).is_err() {
+        unsafe {
+            let _ = DestroyIcon(hicon);
+        }
+        return COMPANION_HICON.get().copied().filter(|&v| v != 0);
+    }
+    Some(raw)
+}
+
 /// 美化伴生面板 Win11 原生外壳：启用平滑圆角、将系统 1px 边线染成暖奶油色，
-/// 并写入任务栏 / Alt-Tab 专属双熊徽章图标（`WM_SETICON`）。
+/// 并复用全局缓存的双熊徽章图标写入任务栏 / Alt-Tab（避免重复开关面板泄漏 `HICON`）。
 pub fn configure_companion_window(
     handle: NativeWindowHandle,
-    icon_rgba: &[u8],
+    load_icon_rgba: impl FnOnce() -> Vec<u8>,
     icon_width: u32,
     icon_height: u32,
 ) {
@@ -241,29 +288,10 @@ pub fn configure_companion_window(
             size_of::<u32>() as u32,
         );
 
-        let expected_len = (icon_width as usize)
-            .saturating_mul(icon_height as usize)
-            .saturating_mul(4);
-        if icon_width > 0 && icon_height > 0 && icon_rgba.len() == expected_len {
-            let mut xor = Vec::with_capacity(icon_rgba.len());
-            for px in icon_rgba.as_chunks::<4>().0 {
-                xor.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-            let mask_stride = (icon_width.div_ceil(32) as usize).saturating_mul(4);
-            let and_mask = vec![0_u8; mask_stride.saturating_mul(icon_height as usize)];
-            if let Ok(hicon) = CreateIcon(
-                None,
-                icon_width as i32,
-                icon_height as i32,
-                1,
-                32,
-                and_mask.as_ptr(),
-                xor.as_ptr(),
-            ) {
-                let lparam = LPARAM(hicon.0 as isize);
-                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(lparam));
-                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(lparam));
-            }
+        if let Some(hicon_raw) = cached_companion_hicon(load_icon_rgba, icon_width, icon_height) {
+            let lparam = LPARAM(hicon_raw);
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(lparam));
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(lparam));
         }
     }
 }
@@ -647,20 +675,45 @@ fn visible_occluder_rect(hwnd: HWND, self_pid: u32) -> Option<PhysicalRect> {
 struct HideSearch {
     fraction: f32,
     headroom: f32,
-    found: Option<DockedWindowTarget>,
+    candidates: Vec<DockedWindowTarget>,
 }
 
-/// 与普通停靠共用宿主过滤和遮挡检查，只选能容纳探头动画的可见顶边。
-pub fn find_hiding_window(fraction: f32, headroom: f32) -> Option<DockedWindowTarget> {
-    let mut search = HideSearch { fraction, headroom, found: None };
+/// 与普通停靠共用宿主过滤和遮挡检查，收集所有可容纳探头动画的可见顶边，
+/// 并按种子随机挑选（有多个候选时尽量避开上一局藏过的窗口）。
+pub fn find_hiding_window(
+    fraction: f32,
+    headroom: f32,
+    seed: u32,
+    avoid_hwnd: Option<NativeWindowHandle>,
+) -> Option<DockedWindowTarget> {
+    let mut search = HideSearch {
+        fraction,
+        headroom,
+        candidates: Vec::with_capacity(8),
+    };
     unsafe {
-        let _ = EnumWindows(Some(enum_hiding_windows), LPARAM(&mut search as *mut HideSearch as isize));
+        let _ = EnumWindows(
+            Some(enum_hiding_windows),
+            LPARAM(&mut search as *mut HideSearch as isize),
+        );
     }
-    search.found
+    if search.candidates.is_empty() {
+        return None;
+    }
+    if search.candidates.len() > 1
+        && let Some(prev) = avoid_hwnd
+    {
+        search.candidates.retain(|c| c.hwnd != prev);
+    }
+    let idx = (seed as usize) % search.candidates.len();
+    Some(search.candidates[idx])
 }
 
 unsafe extern "system" fn enum_hiding_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let search = unsafe { &mut *(lparam.0 as *mut HideSearch) };
+    if search.candidates.len() >= 12 {
+        return BOOL(0);
+    }
     let Some(rect) = visible_occluder_rect(hwnd, std::process::id()) else {
         return BOOL(1);
     };
@@ -684,8 +737,7 @@ unsafe extern "system" fn enum_hiding_windows(hwnd: HWND, lparam: LPARAM) -> BOO
         dpi_scale,
     };
     if matches!(poll_docked_window(target, x), DockedWindowStatus::Visible { .. }) {
-        search.found = Some(target);
-        return BOOL(0);
+        search.candidates.push(target);
     }
     BOOL(1)
 }

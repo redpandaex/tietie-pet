@@ -6,6 +6,7 @@ mod keyboard_ui;
 mod overlay;
 mod platform;
 mod play;
+mod pocket;
 mod quick_menu;
 mod sprites;
 mod state;
@@ -14,7 +15,7 @@ mod typing_duo_overlay;
 
 use std::path::PathBuf;
 
-use gpui::{App, QuitMode};
+use gpui_kit::{App, QuitMode};
 
 use crate::state::AppState;
 
@@ -37,26 +38,14 @@ fn resolve_assets_root() -> PathBuf {
         .join("assets")
 }
 
-fn create_application() -> gpui::Application {
-    #[cfg(target_os = "windows")]
-    {
-        gpui::Application::with_platform(std::rc::Rc::new(
-            gpui_windows::WindowsPlatform::new(false)
-                .expect("failed to initialize Windows platform"),
-        ))
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        gpui_platform::application()
-    }
-}
-
 fn main() {
-    create_application()
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
         // 桌宠常驻系统托盘，关闭伴生面板或切换单/双熊时不退出进程
         .with_quit_mode(QuitMode::Explicit)
         .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+
             let assets_root = resolve_assets_root();
             let app_state = match AppState::init(assets_root) {
                 Ok(state) => state,

@@ -7,22 +7,24 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{
-    Context, MouseButton, MouseDownEvent, ObjectFit, ScrollWheelEvent, Window, div, img,
-    prelude::*, px, rgb, size,
+use gpui_kit::{
+    Context, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, ObjectFit, ScrollEvent,
+    Window, div, img, prelude::*, px, rgb, rgba, size,
 };
-use tietie_core::{BearKind, Facing, TypingTier, WorkArea};
+use tietie_core::{AppCategory, BearKind, Facing, TypingTier, WorkArea};
 
 use crate::keyboard_ui::{KeyboardCache, KeyboardTheme, desk_snack, keyboard_metrics};
 use crate::platform::{
     self, DockedWindowStatus, DockedWindowTarget, NativeWindowHandle, PhysicalPoint,
     RawKeyboardMonitor,
 };
-use crate::sprites::SpriteCache;
 use crate::play;
+use crate::pocket;
+use crate::sprites::SpriteCache;
 use crate::state::{self, AppState};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
+const CALM_TICK_INTERVAL: Duration = Duration::from_millis(33);
 const OCCLUDED_TICK_INTERVAL: Duration = Duration::from_millis(160);
 const DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
 const DOCK_SNAP_ABOVE_DIP: f32 = 52.0;
@@ -58,6 +60,9 @@ pub struct DuoTypingOverlayView {
     scale: f32,
     dpi_scale: f32,
     click_through: bool,
+    woke_from_nap: bool,
+    last_typing_presses: u64,
+    coding_paper_notified: bool,
     pointer: PointerState,
     docked_host: Option<DockedWindowTarget>,
     dock_offset_x: f32,
@@ -97,6 +102,9 @@ impl DuoTypingOverlayView {
             scale: scale.clamp(0.75, 1.5),
             dpi_scale,
             click_through,
+            woke_from_nap: false,
+            last_typing_presses: 0,
+            coding_paper_notified: false,
             pointer: PointerState::Idle,
             docked_host: None,
             dock_offset_x: 0.0,
@@ -114,12 +122,8 @@ impl DuoTypingOverlayView {
                 cx.background_executor().timer(interval).await;
                 let res = this.update(cx, |view, cx| view.tick(cx));
                 match res {
-                    Ok(occluded) => {
-                        interval = if occluded {
-                            OCCLUDED_TICK_INTERVAL
-                        } else {
-                            TICK_INTERVAL
-                        };
+                    Ok(next) => {
+                        interval = next;
                     }
                     Err(_) => break,
                 }
@@ -145,6 +149,11 @@ impl DuoTypingOverlayView {
     pub fn show_bubble(&mut self, text: impl Into<String>, secs: f32, cx: &mut Context<Self>) {
         self.bubble = Some(text.into());
         self.bubble_remaining = secs;
+        cx.notify();
+    }
+
+    pub fn set_sprites(&mut self, sprites: SpriteCache, cx: &mut Context<Self>) {
+        self.sprites = sprites;
         cx.notify();
     }
 
@@ -382,7 +391,7 @@ impl DuoTypingOverlayView {
         if self.click_through {
             return;
         }
-        cx.global_mut::<AppState>().play.breaks.wake_up();
+        self.woke_from_nap = cx.global_mut::<AppState>().play.breaks.wake_up();
         if let Some(cursor) = platform::cursor_pos_physical() {
             if let Some(handle) = self.native_handle {
                 let (area, dpi) = platform::work_area_for_window(handle);
@@ -396,6 +405,10 @@ impl DuoTypingOverlayView {
                 start_dpi: self.dpi_scale.max(0.5),
             };
         } else {
+            if std::mem::take(&mut self.woke_from_nap) {
+                self.bubble = Some("唔……一二布布都醒啦~".to_string());
+                self.bubble_remaining = 2.0;
+            }
             cx.defer(state::record_pat);
         }
     }
@@ -412,9 +425,9 @@ impl DuoTypingOverlayView {
         cx.defer(state::open_quick_menu_at_cursor);
     }
 
-    fn on_scroll_wheel(
+    fn on_scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -429,7 +442,7 @@ impl DuoTypingOverlayView {
         cx.defer(move |cx| state::step_pet_scale(step, cx));
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+    fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
         play::check_return(cx);
         let now = Instant::now();
         let dt = now
@@ -438,6 +451,9 @@ impl DuoTypingOverlayView {
             .clamp(0.001, 0.05);
         self.last_tick = now;
         self.elapsed += dt;
+        if self.elapsed > 3600.0 {
+            self.elapsed %= std::f32::consts::TAU * 100.0;
+        }
 
         if self.bubble_remaining > 0.0 {
             self.bubble_remaining -= dt;
@@ -456,13 +472,19 @@ impl DuoTypingOverlayView {
             } => {
                 if !platform::is_left_mouse_down() {
                     self.pointer = PointerState::Idle;
-                    self.bubble = Some("一起贴贴码字~".to_string());
+                    let line = if std::mem::take(&mut self.woke_from_nap) {
+                        "唔……一二布布都醒啦~"
+                    } else {
+                        "一起贴贴码字~"
+                    };
+                    self.bubble = Some(line.to_string());
                     self.bubble_remaining = 1.8;
                     cx.defer(state::record_pat);
                 } else if let Some(cur) = platform::cursor_pos_physical() {
                     let dx = (cur.x - start_cursor.x) as f32 / start_dpi;
                     let dy = (cur.y - start_cursor.y) as f32 / start_dpi;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_LOGICAL {
+                        self.woke_from_nap = false;
                         self.clear_dock(false);
                         self.dpi_scale = start_dpi;
                         self.pointer = PointerState::Dragging {
@@ -537,11 +559,58 @@ impl DuoTypingOverlayView {
         }
 
         if self.hidden_by_dock_occlusion {
-            return true;
+            return OCCLUDED_TICK_INTERVAL;
         }
 
+        let facing = cx.global::<AppState>().save.preferences.keyboard_facing;
+        let snap = self.raw_keyboard.snapshot(facing);
+        let typed_now = snap.total_presses != self.last_typing_presses;
+        self.last_typing_presses = snap.total_presses;
+        if typed_now && cx.global::<AppState>().play.breaks.is_napping(now) {
+            cx.global_mut::<AppState>().play.breaks.wake_up();
+        }
+        if snap.paper_elapsed.is_some() {
+            if !self.coding_paper_notified {
+                self.coding_paper_notified = true;
+                let is_coding = {
+                    let app = cx.global::<AppState>();
+                    app.save.preferences.env_awareness_enabled
+                        && !app.save.preferences.muted
+                        && app.music_env.env_snapshot().foreground_category == AppCategory::Coding
+                };
+                if is_coding {
+                    self.bubble = Some("写不动先喝口防脱发奶茶，顺便 git commit 一下~".to_string());
+                    self.bubble_remaining = 3.4;
+                }
+            }
+        } else {
+            self.coding_paper_notified = false;
+        }
+        let (music_active, shred_active) = {
+            let app = cx.global::<AppState>();
+            (
+                app.save.preferences.music_groove_enabled && app.music_env.music_snapshot().active,
+                app.pocket.shred_paper_elapsed(BearKind::Yier).is_some()
+                    || app.pocket.shred_paper_elapsed(BearKind::Bubu).is_some(),
+            )
+        };
+        let active = !matches!(self.pointer, PointerState::Idle)
+            || snap.tier != TypingTier::Idle
+            || !snap.key_glow.is_empty()
+            || !snap.ripples.is_empty()
+            || snap.space_heart_progress.is_some()
+            || snap.paper_elapsed.is_some()
+            || music_active
+            || shred_active
+            || cx.global::<AppState>().play.breaks.scene(now).is_some()
+            || cx.global::<AppState>().desk_snack.is_some();
+
         cx.notify();
-        false
+        if active {
+            TICK_INTERVAL
+        } else {
+            CALM_TICK_INTERVAL
+        }
     }
 }
 
@@ -579,10 +648,26 @@ impl Render for DuoTypingOverlayView {
         // 两只小熊各自 138px（不透明体宽约 105px），中心相距 122px 紧挨趴在宽版键盘后方
         let bear_size = (138.0 * self.scale).round();
         let win_cx = win_w * 0.5;
-        let games = &cx.global::<AppState>().play;
-        let (costume, tuck) = play::typing_pose(
-            games.costume((self.x + win_cx) * self.dpi_scale, snap.paper_elapsed),
-        );
+        let app = cx.global::<AppState>();
+        let music = if app.save.preferences.music_groove_enabled {
+            app.music_env.music_snapshot()
+        } else {
+            Default::default()
+        };
+        let env = app.music_env.env_snapshot();
+        let in_meeting = app.save.preferences.env_awareness_enabled
+            && env.foreground_category == AppCategory::MeetingOrRecording;
+        let pocket_count = app.pocket.len();
+        let shred_elapsed = app
+            .pocket
+            .shred_paper_elapsed(BearKind::Yier)
+            .or_else(|| app.pocket.shred_paper_elapsed(BearKind::Bubu));
+
+        let games = &app.play;
+        let (costume, tuck) = play::typing_pose(games.costume(
+            (self.x + win_cx) * self.dpi_scale,
+            shred_elapsed.or(snap.paper_elapsed),
+        ));
         // 收手机时两颗脑袋仍挨着，从共用原画的中心距滑回各自的键区。
         let pair_half_span = (61.0 - 16.0 * tuck) * self.scale;
         let desk_recoil = snap.desk_recoil * 1.2 * self.scale;
@@ -606,11 +691,16 @@ impl Render for DuoTypingOverlayView {
         let desk_top = kb_bottom + kb_m.total_height;
         let kb_top_y = desk_top - (5.0 - 4.0 * tuck) * self.scale;
 
-        // 按键时向下轻拍（正脉冲降低 bottom），同侧回弹微抬，待机双熊错峰轻柔呼吸（无鬼畜抖动）
+        // 按键时向下轻拍（正脉冲降低 bottom），同侧回弹微抬，待机双熊错峰轻柔呼吸；放歌时踩点点头摇摆
+        let music_bob = if music.active && !in_meeting && snap.tier == TypingTier::Idle {
+            music.beat_pulse * 3.8 * self.scale
+        } else {
+            0.0
+        };
         let (yier_breath, bubu_breath) = match snap.tier {
             TypingTier::Idle => (
-                (self.elapsed * 2.3).sin() * 1.0 * self.scale,
-                (self.elapsed * 2.3 + 0.9).sin() * 1.0 * self.scale,
+                (self.elapsed * 2.3).sin() * 1.0 * self.scale + music_bob,
+                (self.elapsed * 2.3 + 0.9).sin() * 1.0 * self.scale + music_bob * 0.92,
             ),
             TypingTier::Sweat => (
                 (self.elapsed * 3.1).sin() * 0.55 * self.scale,
@@ -625,7 +715,13 @@ impl Render for DuoTypingOverlayView {
             (kb_top_y - bubu_torso_from_bottom - snap.duo_bubu_pulse * 1.9 * self.scale + bubu_breath)
                 .max(0.0);
 
-        let opacity = if self.click_through { 0.74 } else { 1.0 };
+        let opacity = if self.click_through {
+            0.74
+        } else if in_meeting {
+            0.84
+        } else {
+            1.0
+        };
 
         let hiding = games.hiding();
         let message = if hiding {
@@ -634,7 +730,7 @@ impl Render for DuoTypingOverlayView {
             self.bubble.clone()
         };
         let figures = if let Some(pose) = costume {
-            let together = pose.phone_scene();
+            let together = pose.phone_scene() && self.sprites.has_custom_phone_art();
             let height = if together { 126.0 } else { 106.0 } * self.scale;
             div().absolute().left_0().right_0().bottom(px(desk_top - 3.0 * self.scale))
                 .flex().items_end().justify_center().gap(px(12.0 * self.scale)).opacity(opacity)
@@ -661,9 +757,20 @@ impl Render for DuoTypingOverlayView {
             .size_full()
             .relative()
             .cursor_grab()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .rounded(px(20.0))
+                    .bg(rgba(0xFFF5E944))
+                    .border_2()
+                    .border_color(rgba(0xE07A5FCC))
+            })
+            .on_drop::<ExternalPaths>(|paths: &ExternalPaths, _, cx| {
+                let dropped = paths.paths().to_vec();
+                cx.defer(move |cx| pocket::handle_dropped_paths(BearKind::Yier, &dropped, cx));
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll))
             // 下层：现代奶白 3D 宽版 60% 机械键盘（左半区草莓粉光 + 右半区蜂蜜杏光 + 涟漪星尘）
             .child(
                 div()
@@ -693,6 +800,33 @@ impl Render for DuoTypingOverlayView {
                         .text_color(rgb(0xF3798E)).child("♥"),
                 )
             })
+            .when(pocket_count > 0 && !self.click_through, |root| {
+                root.child(
+                    div()
+                        .id("pocket-badge-duo")
+                        .absolute()
+                        .right(px(12.0))
+                        .bottom(px(12.0))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(rgba(0xFFF5E9EC))
+                        .border_1()
+                        .border_color(rgb(0xC88A74))
+                        .shadow_sm()
+                        .cursor_pointer()
+                        .font_family("Microsoft YaHei UI")
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x9B4937))
+                        .hover(|s| s.bg(rgb(0xF6DDD0)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.defer(pocket::toggle_pocket_window);
+                        })
+                        .child(format!("兜 {pocket_count}")),
+                )
+            })
             .when_some(message, |root, text| {
                 root.child(
                     div()
@@ -707,7 +841,7 @@ impl Render for DuoTypingOverlayView {
                                 .px(px(10.0))
                                 .py(px(3.0))
                                 .rounded_full()
-                                .bg(rgb(0xFFFBF6))
+                                .bg(rgba(0xFFFBF6F2))
                                 .border_1()
                                 .border_color(rgb(0xE8D4C4))
                                 .shadow_sm()
